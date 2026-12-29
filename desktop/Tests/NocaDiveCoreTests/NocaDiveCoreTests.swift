@@ -463,4 +463,218 @@ struct AudioPlayerTests {
         #expect(player.enqueueChunk(utteranceId: "u3", pcmBase64: samples) == false)
         #expect(player.snapshot.isPlaying == false)
     }
+
+    @Test("Zero-copy raw s16le enqueue updates state without base64 decode")
+    func rawS16LEEnqueue() {
+        let player = AudioPlayer(noAudio: true, initialRate: 1.0)
+        let raw: [UInt8] = [0x00, 0x00, 0x00, 0x20, 0x00, 0x40, 0x00, 0xC0]
+        let ok = raw.withUnsafeBufferPointer { buf in
+            player.enqueueRawS16LE(utteranceId: "raw1", ptr: buf.baseAddress!, byteCount: buf.count)
+        }
+        #expect(ok == true)
+        #expect(player.snapshot.isPlaying == true)
+        #expect(player.snapshot.lastDecodedSampleCount == 4)
+        player.stopBargeIn()
+        #expect(player.snapshot.isPlaying == false)
+    }
+}
+
+@Suite("FastIPCAndDirtyRect")
+struct FastIPCAndDirtyRectTests {
+    @Test("DirtyRectTracker computes exact changed bounding box and skips static frames")
+    func dirtyRectExactBounds() {
+        let w = 64, h = 48, stride = w * 4 + 16
+        var frame = [UInt8](repeating: 32, count: stride * h)
+        let tracker = DirtyRectTracker(pixelByteTolerance: 0)
+
+        let first = frame.withUnsafeBufferPointer {
+            tracker.diffAndUpdate(src: $0.baseAddress!, width: w, height: h, bytesPerRow: stride)
+        }
+        #expect(first.x == 0 && first.y == 0 && first.width == w && first.height == h)
+        #expect(first.changeScore == 1.0)
+
+        let staticRect = frame.withUnsafeBufferPointer {
+            tracker.diffAndUpdate(src: $0.baseAddress!, width: w, height: h, bytesPerRow: stride)
+        }
+        #expect(staticRect.isEmpty)
+
+        // Flip two pixels spanning (11, 7) .. (25, 19).
+        frame[7 * stride + 11 * 4] = 240
+        frame[19 * stride + 25 * 4] = 240
+        let changed = frame.withUnsafeBufferPointer {
+            tracker.diffAndUpdate(src: $0.baseAddress!, width: w, height: h, bytesPerRow: stride)
+        }
+        #expect(changed.y == 7)
+        #expect(changed.height == 13)
+        // Word alignment (UInt64 = 2 px) covers [10..25] inclusive.
+        #expect(changed.x <= 11 && changed.x + changed.width >= 26)
+        #expect(changed.width <= 16)
+    }
+
+    @Test("Fast protocol header sizes and little-endian round-trips match FAST_PROTOCOL.md")
+    func wireHeaderRoundTrips() {
+        #expect(NdFrameHeader.byteSize == 16)
+        #expect(NdFrameMeta.byteSize == 88)
+        #expect(NdInspectMeta.byteSize == 80)
+        #expect(NdPcmHeader.byteSize == 32)
+        #expect(NdAsrEventBin.byteSize == 24)
+        #expect(NdFastCmd.byteSize == 16)
+        #expect(NdTakeoverAbort.byteSize == 24)
+        #expect(ShmFrameRegion.headerSize == 128)
+        #expect(ShmPcmRing.headerSize == 64)
+
+        var hdrBuf = [UInt8](repeating: 0, count: 16)
+        hdrBuf.withUnsafeMutableBytes { raw in
+            NdFrameHeader(kind: .frameReady, flags: 2, payloadLen: 88, seq: 7).write(to: raw.baseAddress!)
+        }
+        let parsed = hdrBuf.withUnsafeBytes { NdFrameHeader.read(from: $0.baseAddress!) }
+        #expect(parsed?.kind == NdMsgKind.frameReady.rawValue)
+        #expect(parsed?.payloadLen == 88)
+        #expect(parsed?.seq == 7)
+    }
+
+    @Test("POSIX SHM double-buffer frame region and inspect slot preserve exact pixels and dirty rect")
+    func shmFrameRoundTrip() throws {
+        let name = "/ndf_t\(getpid())"
+        let region = try ShmFrameRegion(name: name, create: true, slotCapacity: 64 * 1024, inspectCapacity: 16 * 1024)
+        let mapping = CaptureMapping(
+            displayId: 1,
+            displayLogicalBounds: CGRect(x: 0, y: 0, width: 128, height: 64),
+            captureWidthPx: 128,
+            captureHeightPx: 64,
+            backingScale: 2.0
+        )
+        var pixels = [UInt8](repeating: 0x5A, count: 128 * 64 * 4)
+        pixels[4] = 0xEF
+        let dirty = DirtyRect(x: 1, y: 0, width: 10, height: 4, changeScore: 0.0625)
+        let published = try pixels.withUnsafeBytes { raw in
+            try region.publishFrame(
+                pixels: raw.baseAddress!,
+                byteCount: raw.count,
+                displayId: 1,
+                widthPx: 128,
+                heightPx: 64,
+                strideBytes: 128 * 4,
+                dirty: dirty,
+                mapping: mapping,
+                isFullFrame: false
+            )
+        }
+        let got = region.readActiveFrame { meta, raw in
+            (meta, raw[4], raw.count)
+        }
+        #expect(got?.0 == published)
+        #expect(got?.0.dirtyX == 1 && got?.0.dirtyW == 10)
+        #expect(got?.1 == 0xEF)
+        #expect(got?.2 == pixels.count)
+
+        #expect(throws: ShmError.self) {
+            _ = try ShmFrameRegion(name: "/this_shm_name_is_far_too_long_for_macos_posix_limit", create: true)
+        }
+    }
+
+    @Test("POSIX SHM PCM ring wraps cleanly and flushes instantly on generation bump")
+    func shmPcmRingWrapAndFlush() throws {
+        let name = "/nda_t\(getpid())"
+        let ring = try ShmPcmRing(name: name, create: true, capacity: 64)
+        let chunk1 = [UInt8](repeating: 0x11, count: 48)
+        let chunk2 = [UInt8](repeating: 0x22, count: 32)
+        let g0 = ring.generation
+
+        #expect(chunk1.withUnsafeBytes { ring.write(ptr: $0.baseAddress!, byteCount: $0.count) } == true)
+        var read1: [UInt8] = []
+        let n1 = ring.readAvailable(expectedGeneration: g0) { ptr, count in
+            read1 = Array(UnsafeBufferPointer(start: ptr, count: count))
+        }
+        #expect(n1 == 48 && read1 == chunk1)
+
+        // Wrap around the 64-byte ring.
+        #expect(chunk2.withUnsafeBytes { ring.write(ptr: $0.baseAddress!, byteCount: $0.count) } == true)
+        var read2: [UInt8] = []
+        let n2 = ring.readAvailable(expectedGeneration: g0) { ptr, count in
+            read2 = Array(UnsafeBufferPointer(start: ptr, count: count))
+        }
+        #expect(n2 == 32 && read2 == chunk2)
+
+        // Barge-in generation bump invalidates unread bytes immediately.
+        #expect(chunk2.withUnsafeBytes { ring.write(ptr: $0.baseAddress!, byteCount: $0.count) } == true)
+        let g1 = ring.bumpGenerationFlush()
+        #expect(g1 == g0 + 1)
+        #expect(ring.readAvailable(expectedGeneration: g0) { _, _ in } == 0)
+        #expect(ring.readAvailable(expectedGeneration: g1) { _, _ in } == 0)
+    }
+
+    @Test("FastBinaryClient exchanges NDB2 framed binary messages over Unix socket")
+    func fastBinarySocketLoopback() async throws {
+        let sockPath = "/tmp/noca-fast-\(UUID().uuidString.prefix(8)).sock"
+        defer { unlink(sockPath) }
+
+        let serverFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(serverFd >= 0)
+        defer { Darwin.close(serverFd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let utf8 = Array(sockPath.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+            buf.copyBytes(from: utf8)
+            buf[utf8.count] = 0
+        }
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(serverFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        #expect(rc == 0 && Darwin.listen(serverFd, 1) == 0)
+
+        let serverTask = Task.detached { () -> (UInt16, UInt32) in
+            let conn = Darwin.accept(serverFd, nil, nil)
+            defer { Darwin.close(conn) }
+            var buf = [UInt8](repeating: 0, count: 256)
+            let n = Darwin.read(conn, &buf, buf.count)
+            guard n >= NdFrameHeader.byteSize,
+                  let hdr = buf.withUnsafeBytes({ NdFrameHeader.read(from: $0.baseAddress!) }) else {
+                return (0, 0)
+            }
+            // Send back a TTS_PCM_CHUNK frame (32B header + 4B PCM).
+            let pcm: [UInt8] = [0x01, 0x02, 0x03, 0x04]
+            var reply = [UInt8](repeating: 0, count: NdFrameHeader.byteSize + NdPcmHeader.byteSize + pcm.count)
+            reply.withUnsafeMutableBytes { raw in
+                let base = raw.baseAddress!
+                NdFrameHeader(kind: .ttsPcmChunk, flags: 2, payloadLen: UInt32(NdPcmHeader.byteSize + pcm.count), seq: 1).write(to: base)
+                NdPcmHeader(utteranceId: 9, generation: 1, chunkIndex: 0, byteLen: UInt32(pcm.count)).write(to: base.advanced(by: NdFrameHeader.byteSize))
+                _ = pcm.withUnsafeBytes { memcpy(base.advanced(by: NdFrameHeader.byteSize + NdPcmHeader.byteSize), $0.baseAddress!, pcm.count) }
+            }
+            _ = reply.withUnsafeBytes { Darwin.send(conn, $0.baseAddress!, $0.count, 0) }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            return (hdr.kind, hdr.payloadLen)
+        }
+
+        final class Box: @unchecked Sendable {
+            var gotUtterance: UInt64?
+            var gotBytes = 0
+        }
+        let box = Box()
+        let client = FastBinaryClient(socketPath: sockPath)
+        client.onConnectionChanged = { ok in
+            if ok {
+                client.sendFastCmd(NdFastCmd(opcode: .clear))
+            }
+        }
+        client.onMessage = { msg in
+            if case .ttsPcmChunk(let hdr, let data) = msg {
+                box.gotUtterance = hdr.utteranceId
+                box.gotBytes = data.count
+            }
+        }
+        client.start()
+        for _ in 0..<40 {
+            if box.gotUtterance != nil { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        client.stop()
+        let seen = await serverTask.value
+        #expect(seen.0 == NdMsgKind.fastCmd.rawValue && seen.1 == 16)
+        #expect(box.gotUtterance == 9 && box.gotBytes == 4)
+    }
 }

@@ -1,6 +1,12 @@
 # Build outputs
 asr/target/
 asr/upstream/
+bridge-rs/target/
+tts-native/*.o
+tts-native/src/*.o
+tts-native/test/*.o
+tts-native/noca-neutts-native
+tts-native/test_native
 desktop/.build/
 desktop/dist/
 **/__pycache__/

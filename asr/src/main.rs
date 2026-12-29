@@ -1,11 +1,13 @@
 mod audio;
+mod binproto;
 mod daemon;
 mod engine;
 mod protocol;
+mod shm_ring;
 mod sys;
 
 use audio::{PcmFormat, TARGET_SAMPLE_RATE, read_stdin_chunk, read_wav_16k_mono};
-use engine::{AsrPipeline, EngineConfig, LoadedModels};
+use engine::{AsrPipeline, DEFAULT_PARTIAL_MIN_INTERVAL_MS, EngineConfig, LoadedModels};
 use protocol::{BiasConfig, Sequencer, VoiceMode, error_payload};
 use serde_json::json;
 use std::io::{self, Write};
@@ -19,7 +21,9 @@ enum RunMode {
     Wav { path: PathBuf, stream: bool },
     StdinPcm { format: PcmFormat },
     Daemon {
-        socket: PathBuf,
+        ndjson_socket: Option<PathBuf>,
+        binary_socket: Option<PathBuf>,
+        shm_ring: Option<String>,
         stdin_pcm: bool,
         format: PcmFormat,
         no_mic: bool,
@@ -38,7 +42,7 @@ fn print_usage() {
          USAGE:\n\
          \tnoca-tinyasr --wav <path.wav> [--stream] [OPTIONS]\n\
          \tnoca-tinyasr --stdin-pcm [--pcm-format f32le|s16le] [OPTIONS]\n\
-         \tnoca-tinyasr --daemon [--socket <path>] [--stdin-pcm | --no-mic] [OPTIONS]\n\
+         \tnoca-tinyasr --daemon [--socket <path>] [--binary-sock <path>] [--shm-ring <name>] [--stdin-pcm | --no-mic] [OPTIONS]\n\
          \n\
          OPTIONS:\n\
          \t--model-dir <dir>            Model directory (default: /Users/alvin/models/tinyasr)\n\
@@ -53,9 +57,12 @@ fn print_usage() {
          \t--vad-threshold <0..1>       Silero VAD speech-start threshold (default: 0.50)\n\
          \t--vad-off-threshold <0..1>   Silero VAD speech-end threshold (default: threshold - 0.15)\n\
          \t--silence-hangover-ms <ms>   Silence before speech_end in VAD mode (default: 700)\n\
+         \t--partial-min-interval-ms <ms> Min interval between partial events (default: 40)\n\
          \t--bias-terms <csv>           Comma-separated context-biasing phrases (hotwords)\n\
          \t--bias-score <f32>           Per-BPE-token bias bonus (default: 0 = upstream 1.3)\n\
-         \t--pcm-format f32le|s16le     Raw stdin PCM sample format (default: f32le)\n\
+         \t--binary-sock <path>         NDB2 binary zero-copy Unix domain socket\n\
+         \t--shm-ring <name>            NDPC POSIX SHM PCM ring (<31B on macOS, e.g. /nda_asr01)\n\
+         \t--pcm-format f32le|s16le     Raw stdin/SHM PCM sample format (default: f32le)\n\
          \t-h, --help                   Show this help"
     );
 }
@@ -73,6 +80,8 @@ fn parse_cli() -> Result<Cli, String> {
     let mut daemon = false;
     let mut no_mic = false;
     let mut socket: Option<PathBuf> = None;
+    let mut binary_socket: Option<PathBuf> = None;
+    let mut shm_ring: Option<String> = None;
     let mut pcm_format = PcmFormat::F32le;
 
     let mut model_dir = PathBuf::from(DEFAULT_MODEL_DIR);
@@ -87,6 +96,7 @@ fn parse_cli() -> Result<Cli, String> {
     let mut vad_threshold: f32 = 0.50;
     let mut vad_off_threshold: Option<f32> = None;
     let mut silence_hangover_ms: u64 = 700;
+    let mut partial_min_interval_ms: u64 = DEFAULT_PARTIAL_MIN_INTERVAL_MS;
     let mut bias = BiasConfig::default();
 
     while let Some(arg) = args.next() {
@@ -101,6 +111,8 @@ fn parse_cli() -> Result<Cli, String> {
             "--daemon" => daemon = true,
             "--no-mic" => no_mic = true,
             "--socket" => socket = Some(PathBuf::from(next_arg(&mut args, "--socket")?)),
+            "--binary-sock" => binary_socket = Some(PathBuf::from(next_arg(&mut args, "--binary-sock")?)),
+            "--shm-ring" => shm_ring = Some(next_arg(&mut args, "--shm-ring")?),
             "--pcm-format" => pcm_format = PcmFormat::parse(&next_arg(&mut args, "--pcm-format")?)?,
             "--model-dir" => model_dir = PathBuf::from(next_arg(&mut args, "--model-dir")?),
             "--model" => model_file = Some(PathBuf::from(next_arg(&mut args, "--model")?)),
@@ -151,6 +163,16 @@ fn parse_cli() -> Result<Cli, String> {
                 }
                 silence_hangover_ms = v;
             }
+            "--partial-min-interval-ms" => {
+                let raw = next_arg(&mut args, "--partial-min-interval-ms")?;
+                let v = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --partial-min-interval-ms '{raw}'"))?;
+                if v > 2000 {
+                    return Err("--partial-min-interval-ms must be in 0..=2000".to_owned());
+                }
+                partial_min_interval_ms = v;
+            }
             "--bias-terms" => {
                 let raw = next_arg(&mut args, "--bias-terms")?;
                 bias.terms = raw
@@ -179,12 +201,19 @@ fn parse_cli() -> Result<Cli, String> {
         return Err("--vad-off-threshold must be < --vad-threshold".to_owned());
     }
 
-    let run_mode = if daemon {
+    let run_mode = if daemon || binary_socket.is_some() || shm_ring.is_some() {
         if wav_path.is_some() {
-            return Err("--daemon cannot be combined with --wav".to_owned());
+            return Err("--daemon/--binary-sock/--shm-ring cannot be combined with --wav".to_owned());
         }
+        let ndjson_socket = if socket.is_some() || binary_socket.is_none() {
+            Some(socket.unwrap_or_else(daemon::default_socket_path))
+        } else {
+            None
+        };
         RunMode::Daemon {
-            socket: socket.unwrap_or_else(daemon::default_socket_path),
+            ndjson_socket,
+            binary_socket,
+            shm_ring,
             stdin_pcm,
             format: pcm_format,
             no_mic,
@@ -197,7 +226,7 @@ fn parse_cli() -> Result<Cli, String> {
     } else if stdin_pcm {
         RunMode::StdinPcm { format: pcm_format }
     } else {
-        return Err("specify one of --wav <path>, --stdin-pcm, or --daemon (try --help)".to_owned());
+        return Err("specify one of --wav <path>, --stdin-pcm, --daemon, or --binary-sock <path>".to_owned());
     };
 
     Ok(Cli {
@@ -215,6 +244,7 @@ fn parse_cli() -> Result<Cli, String> {
             vad_threshold,
             vad_off_threshold: off,
             silence_hangover_ms,
+            partial_min_interval_ms,
             bias,
         },
     })
@@ -255,11 +285,22 @@ fn main() {
         RunMode::Wav { path, stream } => run_wav(&loaded, &cli.cfg, &path, stream),
         RunMode::StdinPcm { format } => run_stdin_pcm(&loaded, &cli.cfg, format),
         RunMode::Daemon {
-            socket,
+            ndjson_socket,
+            binary_socket,
+            shm_ring,
             stdin_pcm,
             format,
             no_mic,
-        } => daemon::run_daemon(&loaded, &cli.cfg, &socket, stdin_pcm, format, no_mic),
+        } => daemon::run_daemon(
+            &loaded,
+            &cli.cfg,
+            ndjson_socket.as_deref(),
+            binary_socket.as_deref(),
+            shm_ring.as_deref(),
+            stdin_pcm,
+            format,
+            no_mic,
+        ),
     };
 
     if let Err(e) = result {
@@ -291,7 +332,6 @@ fn run_wav(
         let t0 = Instant::now();
         if pipeline.mode == VoiceMode::Ptt {
             pipeline.start_ptt()?;
-            // Feed in 40 ms frames (640 samples) to simulate live streaming.
             for frame in pcm.chunks(640) {
                 for ev in pipeline.push_audio(frame) {
                     emit_line(&seq.line(ev.event_type, ev.payload));
@@ -358,7 +398,6 @@ fn run_stdin_pcm(
     let mut pipeline = AsrPipeline::new(loaded, cfg);
     emit_line(&seq.line("asr.ready", pipeline.ready_payload(true, "stdin", None)));
     if pipeline.mode == VoiceMode::Ptt {
-        // In non-daemon --stdin-pcm PTT mode, the pipe lifetime itself is the push-to-talk window.
         let _ = pipeline.start_ptt()?;
     }
 

@@ -162,16 +162,26 @@ impl StreamResampler {
         }
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.push_into(input, &mut out);
+        out
+    }
+
+    /// Zero-alloc resampling into caller-supplied reusable `out` buffer.
+    pub fn push_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        out.clear();
         if input.is_empty() {
-            return Vec::new();
+            return;
         }
         if self.in_rate == self.out_rate {
-            return input.to_vec();
+            out.extend_from_slice(input);
+            return;
         }
         let step = self.in_rate as f64 / self.out_rate as f64;
         let est = ((input.len() as f64) / step).ceil() as usize + 2;
-        let mut out = Vec::with_capacity(est);
+        out.reserve(est);
 
         if let Some(prev) = self.prev {
             while self.pos < 0.0 {
@@ -191,7 +201,6 @@ impl StreamResampler {
         }
         self.prev = input.last().copied();
         self.pos -= n as f64;
-        out
     }
 }
 
@@ -228,12 +237,14 @@ impl MicCapture {
         let stream = match sample_format {
             SampleFormat::F32 => {
                 let mut rs = StreamResampler::new(in_rate, TARGET_SAMPLE_RATE);
+                let mut mono = Vec::with_capacity(2048);
                 let ch = channels as usize;
                 device.build_input_stream(
                     &config,
                     move |data: &[f32], _| {
-                        let mono = downmix_f32(data, ch);
-                        let resampled = rs.push(&mono);
+                        downmix_f32_into(data, ch, &mut mono);
+                        let mut resampled = Vec::new();
+                        rs.push_into(&mono, &mut resampled);
                         if !resampled.is_empty() {
                             let _ = tx.try_send(resampled);
                         }
@@ -244,12 +255,14 @@ impl MicCapture {
             }
             SampleFormat::I16 => {
                 let mut rs = StreamResampler::new(in_rate, TARGET_SAMPLE_RATE);
+                let mut mono = Vec::with_capacity(2048);
                 let ch = channels as usize;
                 device.build_input_stream(
                     &config,
                     move |data: &[i16], _| {
-                        let mono = downmix_i16(data, ch);
-                        let resampled = rs.push(&mono);
+                        downmix_i16_into(data, ch, &mut mono);
+                        let mut resampled = Vec::new();
+                        rs.push_into(&mono, &mut resampled);
                         if !resampled.is_empty() {
                             let _ = tx.try_send(resampled);
                         }
@@ -260,12 +273,14 @@ impl MicCapture {
             }
             SampleFormat::U16 => {
                 let mut rs = StreamResampler::new(in_rate, TARGET_SAMPLE_RATE);
+                let mut mono = Vec::with_capacity(2048);
                 let ch = channels as usize;
                 device.build_input_stream(
                     &config,
                     move |data: &[u16], _| {
-                        let mono = downmix_u16(data, ch);
-                        let resampled = rs.push(&mono);
+                        downmix_u16_into(data, ch, &mut mono);
+                        let mut resampled = Vec::new();
+                        rs.push_into(&mono, &mut resampled);
                         if !resampled.is_empty() {
                             let _ = tx.try_send(resampled);
                         }
@@ -305,31 +320,39 @@ impl MicCapture {
     }
 }
 
-fn downmix_f32(data: &[f32], ch: usize) -> Vec<f32> {
+fn downmix_f32_into(data: &[f32], ch: usize, out: &mut Vec<f32>) {
+    out.clear();
     if ch == 1 {
-        return data.iter().map(|s| s.clamp(-1.0, 1.0)).collect();
+        out.reserve(data.len());
+        out.extend(data.iter().map(|s| s.clamp(-1.0, 1.0)));
+        return;
     }
-    data.chunks_exact(ch)
-        .map(|f| (f.iter().copied().sum::<f32>() / ch as f32).clamp(-1.0, 1.0))
-        .collect()
+    let frames = data.len() / ch;
+    out.reserve(frames);
+    let inv = 1.0 / ch as f32;
+    for f in data.chunks_exact(ch) {
+        out.push((f.iter().copied().sum::<f32>() * inv).clamp(-1.0, 1.0));
+    }
 }
 
-fn downmix_i16(data: &[i16], ch: usize) -> Vec<f32> {
-    data.chunks_exact(ch)
-        .map(|f| {
-            let sum: f32 = f.iter().map(|&s| s as f32 / 32768.0).sum();
-            (sum / ch as f32).clamp(-1.0, 1.0)
-        })
-        .collect()
+fn downmix_i16_into(data: &[i16], ch: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(data.len() / ch);
+    let inv = 1.0 / (ch as f32 * 32768.0);
+    for f in data.chunks_exact(ch) {
+        let sum: f32 = f.iter().map(|&s| s as f32).sum();
+        out.push((sum * inv).clamp(-1.0, 1.0));
+    }
 }
 
-fn downmix_u16(data: &[u16], ch: usize) -> Vec<f32> {
-    data.chunks_exact(ch)
-        .map(|f| {
-            let sum: f32 = f.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).sum();
-            (sum / ch as f32).clamp(-1.0, 1.0)
-        })
-        .collect()
+fn downmix_u16_into(data: &[u16], ch: usize, out: &mut Vec<f32>) {
+    out.clear();
+    out.reserve(data.len() / ch);
+    let inv = 1.0 / (ch as f32 * 32768.0);
+    for f in data.chunks_exact(ch) {
+        let sum: f32 = f.iter().map(|&s| s as f32 - 32768.0).sum();
+        out.push((sum * inv).clamp(-1.0, 1.0));
+    }
 }
 
 pub fn read_stdin_chunk(

@@ -6,20 +6,20 @@ NOCA Dive implements a local, supervised, Skydive-style desktop co-pilot on macO
 
 ```mermaid
 flowchart LR
-  User["User (Voice PTT/VAD or Text Cmd+D)"] --> ASR["noca-tinyasr (Rust, GPL-3.0 subprocess)"]
-  User --> HUD["NOCA Dive.app HUD + InputGuard + AudioPlayer (Swift)"]
+  User["User (Voice PTT/VAD or Text Cmd+D)"] --> ASR["noca-tinyasr (Rust, GPL-3.0, 107.5x RT)"]
+  User --> HUD["NOCA Dive.app (Swift, BGRA8 SHM + AVAudioEngine)"]
   SCK["ScreenCaptureKit (excludes own windows)"] --> HUD
-  HUD <-->|"Unix Socket NDJSON (0600, max 16 MiB)"| Bridge["noca-dive-bridge (Python stdlib)"]
-  ASR <-->|"Unix Socket NDJSON (IPC boundary)"| Bridge
-  TTS["noca-neutts (Node Worker, NeuTTS Mini 1 WASM)"] <-->|"Unix Socket NDJSON (0600, 24 kHz s16le)"| Bridge
-  Bridge --> Fast["Dual-Route Fast Router (<5 ms, 0 VLM)"]
-  Bridge --> Model["gemma4-mac-infer (NOCA-1.2-E2B, assistant)"]
+  HUD <-->|"NDB2 bin sock + NDFR/NDPC POSIX SHM (0600)"| Bridge["noca-dive-core (Pure Rust, 832 KB, 0 Python)"]
+  ASR <-->|"NDB2/NDJSON Unix sock (IPC boundary)"| Bridge
+  TTS["noca-neutts-native (Pure C11, 156 KB, 33.2x RT)"] <-->|"NDB2 + NDPC POSIX SHM (0600)"| Bridge
+  Bridge --> Fast["Zero-Alloc Fast Router (42 ns p50, 0 VLM)"]
+  Bridge --> Model["gemma4-mac-infer (NOCA-1.2-E2B, assistant B=6, NDB2)"]
   Model --> Adapter["NOCA pixels Adapter + Loop Detector"]
-  Adapter --> Safety["Two-Tier Synchronous Safety Gate"]
+  Adapter --> Safety["Two-Tier Synchronous Safety Gate (2.0 us p50)"]
   Safety -->|"Tier 2 confirm (timeout = reject)"| HUD
   Safety -->|"Allowed / Approved"| HUD
   Fast --> HUD
-  Bridge --> Audit["SQLite Audit Ledger (0600, zero raw media)"]
+  Bridge --> Audit["Background libsqlite3 WAL Ledger (0600, 0 raw media)"]
   HUD --> CG["CGEvent Actuation / Overlay Ink"]
 ```
 
@@ -56,10 +56,11 @@ NOCA Dive therefore talks straight to `gemma4-mac-infer` (`127.0.0.1:18210`) whi
 
 ```text
 --spec assistant --assistant-model NOCA-1.2-E2B-assistant-Q8_0.gguf
---spec-block-len 4 --mem-budget-gb 0 --kv-type int8 --max-seq-len 0
+--spec-block-len 6 --mem-budget-gb 0 --kv-type int8 --max-seq-len 0
+--unix-sock ~/.local/state/noca-dive/run/engine.sock
 ```
 
-Live multimodal verification (`1280x800` screenshots against `NOCA-1.2-E2B-UD-Q4_K_XL`) found that `--spec ngram` and `--spec ngram+assistant` corrupt tool-call JSON and coordinates in current `gemma4-mac-infer`, while `--spec assistant` matches `--spec none` exactly. `ngram` remains opt-in via `NOCA_SPEC_MODE` only.
+`gemma4-mac-infer` (`perf/noca-dive-fast@6ef85e9`) fixed the stack-buffer `SIGBUS` and SWA ring overwrite bugs across speculative modes (`assistant`, `schema`, `ngram+schema+assistant`) and added multimodal system/tool prefix KV caching (`26.9 ms` repeat TTFT), GPU bicubic resize + dirty-rect patch-delta ViT caching (`0 / 705,024` F16 bit diffs), and `NDB2` raw-pixel `--unix-sock` (`160.0 ms` new-screen TTFT via `raw://latest`). Defaulting to `--spec assistant --spec-block-len 6` gives `224.2 tok/s` (`1.83x` over `--spec none`) with exact parity.
 
 - Requests omit `max_tokens`, send `Content-Length` (never `Transfer-Encoding: chunked`, which `g4_server.c` rejects with HTTP 400), and keep `enable_thinking: true`, `think_budget: -1`, `repeat_penalty: 1.0`.
 - `X-Vision-Tier: 560` is used for live desktop frames and `1120` for `zoom_screenshot` inspect crops.

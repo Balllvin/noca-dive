@@ -1269,6 +1269,18 @@ public struct SessionCreatedSafetyInfo: Codable, Sendable, Equatable {
     }
 }
 
+public struct SessionCreatedFastIPCInfo: Codable, Sendable, Equatable {
+    public var binSocket: String?
+    public var frameShm: String?
+    public var ttsShm: String?
+
+    enum CodingKeys: String, CodingKey {
+        case binSocket = "bin_socket"
+        case frameShm = "frame_shm"
+        case ttsShm = "tts_shm"
+    }
+}
+
 public struct SessionCreatedPayload: Codable, Sendable, Equatable {
     public var sessionId: String
     public var mode: DiveMode?
@@ -1281,6 +1293,7 @@ public struct SessionCreatedPayload: Codable, Sendable, Equatable {
     public var asr: SessionCreatedASRInfo?
     public var tts: SessionCreatedTTSInfo?
     public var safety: SessionCreatedSafetyInfo?
+    public var fastIpc: SessionCreatedFastIPCInfo?
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
@@ -1291,6 +1304,7 @@ public struct SessionCreatedPayload: Codable, Sendable, Equatable {
         case dryRun = "dry_run"
         case coordinateScale = "coordinate_scale"
         case model, asr, tts, safety
+        case fastIpc = "fast_ipc"
     }
 }
 

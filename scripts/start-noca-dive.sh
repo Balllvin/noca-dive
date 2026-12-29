@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.swiftly/bin:$PATH"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE_DIR="${NOCA_DIVE_STATE_DIR:-$HOME/.local/state/noca-dive}"
 RUN_DIR="$STATE_DIR/run"
 LOG_DIR="$STATE_DIR/logs"
+
+BRIDGE_BIN="${NOCA_BRIDGE_BIN:-$ROOT_DIR/bridge-rs/target/release/noca-dive-core}"
 BRIDGE_SOCK="${NOCA_DIVE_SOCKET:-$RUN_DIR/bridge.sock}"
+BRIDGE_BIN_SOCK="${NOCA_DIVE_BIN_SOCKET:-$RUN_DIR/bridge.bin.sock}"
+FRAME_SHM="${NOCA_DIVE_FRAME_SHM:-/ndf_noca01}"
+TTS_SHM="${NOCA_DIVE_TTS_SHM:-/nda_noca01}"
 ASR_SOCK="${NOCA_DIVE_ASR_SOCKET:-$RUN_DIR/tinyasr.sock}"
+ASR_BIN_SOCK="${NOCA_DIVE_ASR_BIN_SOCKET:-$RUN_DIR/tinyasr.bin.sock}"
 TTS_SOCK="${NOCA_DIVE_TTS_SOCKET:-$RUN_DIR/tts.sock}"
+TTS_BIN_SOCK="${NOCA_DIVE_TTS_BIN_SOCKET:-$RUN_DIR/tts.bin.sock}"
+ENGINE_SOCK="${NOCA_ENGINE_UNIX_SOCK:-$RUN_DIR/engine.sock}"
 HTTP_PORT="${NOCA_DIVE_HTTP_PORT:-18220}"
 MODEL_PORT="${NOCA_DIVE_MODEL_PORT:-18210}"
 MODEL_HOST="127.0.0.1"
@@ -20,10 +28,15 @@ SHADERS_DIR="${NOCA_SHADERS_DIR:-/Users/alvin/src/gemma4-mac-infer/shaders}"
 MODEL_PATH="${NOCA_MODEL_PATH:-/Users/alvin/src/noca-1.1/train/runs/noca12_polish_export/NOCA-1.2-E2B-UD-Q4_K_XL.gguf}"
 MMPROJ_PATH="${NOCA_MMPROJ_PATH:-/Users/alvin/src/noca-1.1/train/runs/noca12_polish_export/mmproj-NOCA-1.2-E2B-F16.gguf}"
 ASSISTANT_PATH="${NOCA_ASSISTANT_PATH:-/Users/alvin/src/noca-1.1/train/runs/noca12_assistant_export/NOCA-1.2-E2B-assistant-Q8_0.gguf}"
+SPEC_MODE="${NOCA_SPEC_MODE:-assistant}"
+SPEC_BLOCK_LEN="${NOCA_SPEC_BLOCK_LEN:-6}"
+
 ASR_BIN="${NOCA_TINYASR_BIN:-$ROOT_DIR/asr/target/release/noca-tinyasr}"
-ASR_MODEL_DIR="${NOCA_TINYASR_MODEL_DIR:-/Users/alvin/models/tinyasr}"
+ASR_MODEL_DIR="${NOCA_DIVE_ASR_MODEL_DIR:-/Users/alvin/models/tinyasr}"
 ASR_BIAS_TERMS="${NOCA_TINYASR_BIAS_TERMS:-export,PDF,spreadsheet,header row,bold,annotations,Guide,Act,Safari,Finder}"
-TTS_SCRIPT="${NOCA_TTS_SCRIPT:-$ROOT_DIR/tts/bin/noca-neutts.mjs}"
+
+TTS_NATIVE_BIN="${NOCA_TTS_NATIVE_BIN:-$ROOT_DIR/tts-native/noca-neutts-native}"
+TTS_WASM_SCRIPT="${NOCA_TTS_SCRIPT:-$ROOT_DIR/tts/bin/noca-neutts.mjs}"
 TTS_MODEL_DIR="${NOCA_DIVE_TTS_MODEL_DIR:-/Users/alvin/models/neutts-mini-1}"
 TTS_VOICE="${NOCA_TTS_VOICE:-amelia}"
 TTS_RATE="${NOCA_TTS_RATE:-1.0}"
@@ -43,26 +56,28 @@ while [[ $# -gt 0 ]]; do
     --skip-model) SKIP_MODEL=1; shift ;;
     --skip-asr) SKIP_ASR=1; shift ;;
     --skip-tts) SKIP_TTS=1; shift ;;
-    --skip-desktop) SKIP_DESKTOP=1; shift ;;
     --no-audio) NO_AUDIO=1; shift ;;
+    --skip-desktop) SKIP_DESKTOP=1; shift ;;
     --status) MODE="status"; shift ;;
     --stop) MODE="stop"; shift ;;
     --socket) BRIDGE_SOCK="$2"; shift 2 ;;
+    --bin-socket) BRIDGE_BIN_SOCK="$2"; shift 2 ;;
     --http-port) HTTP_PORT="$2"; shift 2 ;;
     --model-port) MODEL_PORT="$2"; shift 2 ;;
     -h|--help)
       cat <<'EOF'
 Usage: scripts/start-noca-dive.sh [options]
-  --dry-run        Print planned commands and run safe dry-run checks without side effects.
+  --dry-run        Print planned zero-Python native launch commands without side effects.
   --skip-model     Do not start gemma4-mac-infer (use existing server if running).
   --skip-asr       Do not start noca-tinyasr.
-  --skip-tts       Do not start noca-neutts.
+  --skip-tts       Do not start noca-neutts-native (or WASM fallback).
   --no-audio       Pass --no-audio to NOCA Dive.app (silent audio decode test mode).
   --skip-desktop   Do not open NOCA Dive.app.
-  --status         Print status of engine, TinyASR, bridge, and desktop app.
+  --status         Print status of engine, TinyASR, NeuTTS, Rust bridge, and app.
   --stop           Stop PID-tracked NOCA Dive processes cleanly.
-  --socket PATH    Override bridge Unix domain socket path.
-  --http-port N    Override bridge read-only HTTP port (default 18220).
+  --socket PATH    Override compat NDJSON Unix socket path.
+  --bin-socket P   Override binary NDB2 Unix socket path.
+  --http-port N    Override read-only HTTP port (default 18220).
   --model-port N   Override gemma4-mac-infer port (default 18210).
 EOF
       exit 0
@@ -70,21 +85,6 @@ EOF
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
 done
-
-pick_python() {
-  for cand in /opt/homebrew/bin/python3 python3.13 python3.12 python3; do
-    if command -v "$cand" >/dev/null 2>&1; then
-      if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-        command -v "$cand"
-        return 0
-      fi
-    fi
-  done
-  command -v python3
-}
-
-PYTHON_BIN="$(pick_python)"
-NODE_BIN="$(command -v /opt/homebrew/bin/node || command -v node || true)"
 
 pid_alive() {
   local pf="$1"
@@ -146,10 +146,6 @@ fi
 mkdir -p "$RUN_DIR" "$LOG_DIR"
 chmod 700 "$STATE_DIR" "$RUN_DIR" "$LOG_DIR"
 
-# Default to --spec assistant (opt-in NOCA_SPEC_MODE=ngram+assistant warns of
-# live multimodal tool-call corruption observed in gemma4-mac-infer).
-SPEC_MODE="${NOCA_SPEC_MODE:-assistant}"
-
 ENGINE_CMD=(
   "$ENGINE_BIN"
   --model "$MODEL_PATH"
@@ -157,47 +153,62 @@ ENGINE_CMD=(
   --shaders "$SHADERS_DIR"
   --spec "$SPEC_MODE"
   --assistant-model "$ASSISTANT_PATH"
-  --spec-block-len 4
+  --spec-block-len "$SPEC_BLOCK_LEN"
   --mem-budget-gb 0
   --kv-type int8
   --max-seq-len 0
   --host "$MODEL_HOST"
   --port "$MODEL_PORT"
+  --unix-sock "$ENGINE_SOCK"
 )
 
 ASR_CMD=(
   "$ASR_BIN"
   --daemon
   --socket "$ASR_SOCK"
+  --binary-sock "$ASR_BIN_SOCK"
   --model-dir "$ASR_MODEL_DIR"
   --mode ptt
   --bias-terms "$ASR_BIAS_TERMS"
 )
 
-TTS_CMD=(
-  "${NODE_BIN:-node}"
-  "$TTS_SCRIPT"
-  --daemon
-  --socket "$TTS_SOCK"
-  --model-dir "$TTS_MODEL_DIR"
-  --voice "$TTS_VOICE"
-  --rate "$TTS_RATE"
-)
+if [[ -x "$TTS_NATIVE_BIN" ]]; then
+  TTS_KIND="native-c11"
+  TTS_CMD=(
+    "$TTS_NATIVE_BIN"
+    --daemon
+    --socket "$TTS_SOCK"
+    --bin-sock "$TTS_BIN_SOCK"
+    --shm-pcm "$TTS_SHM"
+    --preload
+    --warm-cache
+  )
+else
+  TTS_KIND="wasm-fallback"
+  NODE_BIN="$(command -v /opt/homebrew/bin/node || command -v node || true)"
+  TTS_CMD=(
+    "${NODE_BIN:-node}"
+    "$TTS_WASM_SCRIPT"
+    --daemon
+    --socket "$TTS_SOCK"
+    --model-dir "$TTS_MODEL_DIR"
+    --voice "$TTS_VOICE"
+    --rate "$TTS_RATE"
+  )
+fi
 
 BRIDGE_CMD=(
-  "$PYTHON_BIN" -m noca_dive_bridge
+  "$BRIDGE_BIN"
   --socket "$BRIDGE_SOCK"
+  --bin-socket "$BRIDGE_BIN_SOCK"
   --http-port "$HTTP_PORT"
+  --frame-shm "$FRAME_SHM"
+  --tts-shm "$TTS_SHM"
   --model-url "http://$MODEL_HOST:$MODEL_PORT"
+  --engine-unix-sock "$ENGINE_SOCK"
   --spec-mode "$SPEC_MODE"
   --asr-socket "$ASR_SOCK"
-  --asr-bin "$ASR_BIN"
-  --asr-model-dir "$ASR_MODEL_DIR"
   --tts-socket "$TTS_SOCK"
-  --tts-script "$TTS_SCRIPT"
-  --tts-model-dir "$TTS_MODEL_DIR"
-  --tts-voice "$TTS_VOICE"
-  --tts-rate "$TTS_RATE"
   --db "$DB_PATH"
 )
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -211,8 +222,7 @@ if [[ "$SKIP_TTS" -eq 1 ]]; then
 fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "[dry-run] python=$PYTHON_BIN"
-  echo "[dry-run] node=${NODE_BIN:-missing}"
+  echo "[dry-run] runtime=zero-python-native"
   echo "[dry-run] engine_cmd: ${ENGINE_CMD[*]}"
   echo "[dry-run] engine_present=$([[ -x "$ENGINE_BIN" ]] && echo yes || echo no)"
   echo "[dry-run] model_present=$([[ -f "$MODEL_PATH" ]] && echo yes || echo no)"
@@ -221,12 +231,13 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] asr_cmd: ${ASR_CMD[*]}"
   echo "[dry-run] asr_present=$([[ -x "$ASR_BIN" ]] && echo yes || echo no)"
   echo "[dry-run] asr_models_present=$([[ -d "$ASR_MODEL_DIR" ]] && echo yes || echo no)"
+  echo "[dry-run] tts_kind=$TTS_KIND"
   echo "[dry-run] tts_cmd: ${TTS_CMD[*]}"
-  echo "[dry-run] tts_present=$([[ -f "$TTS_SCRIPT" && -n "$NODE_BIN" ]] && echo yes || echo no)"
+  echo "[dry-run] tts_present=$([[ -x "$TTS_NATIVE_BIN" || -f "$TTS_WASM_SCRIPT" ]] && echo yes || echo no)"
   echo "[dry-run] tts_models_present=$([[ -d "$TTS_MODEL_DIR" ]] && echo yes || echo no)"
-  echo "[dry-run] bridge_cmd: PYTHONPATH=$ROOT_DIR/bridge ${BRIDGE_CMD[*]}"
+  echo "[dry-run] bridge_cmd: ${BRIDGE_CMD[*]}"
+  echo "[dry-run] bridge_present=$([[ -x "$BRIDGE_BIN" ]] && echo yes || echo no)"
   echo "[dry-run] app_bundle=$APP_BUNDLE present=$([[ -d "$APP_BUNDLE" ]] && echo yes || echo no)"
-  PYTHONPATH="$ROOT_DIR/bridge" "$PYTHON_BIN" -c 'import noca_dive_bridge; print("[dry-run] bridge_import=ok version=" + noca_dive_bridge.__version__)'
   exit 0
 fi
 
@@ -239,7 +250,7 @@ if [[ "$SKIP_MODEL" -eq 0 ]]; then
     [[ -f "$MODEL_PATH" ]] || { echo "missing NOCA-1.2-E2B model: $MODEL_PATH" >&2; exit 1; }
     [[ -f "$MMPROJ_PATH" ]] || { echo "missing mmproj: $MMPROJ_PATH" >&2; exit 1; }
     [[ -f "$ASSISTANT_PATH" ]] || { echo "missing assistant drafter: $ASSISTANT_PATH" >&2; exit 1; }
-    echo "starting gemma4-mac-infer on $MODEL_HOST:$MODEL_PORT..."
+    echo "starting gemma4-mac-infer on $MODEL_HOST:$MODEL_PORT (unix=$ENGINE_SOCK)..."
     nohup "${ENGINE_CMD[@]}" >"$LOG_DIR/model.log" 2>&1 &
     echo $! >"$RUN_DIR/model.pid"
     for _ in $(seq 1 120); do
@@ -248,43 +259,44 @@ if [[ "$SKIP_MODEL" -eq 0 ]]; then
         break
       fi
       pid_alive "$RUN_DIR/model.pid" || { echo "model exited early; see $LOG_DIR/model.log" >&2; exit 1; }
-      sleep 0.5
+      sleep 0.25
     done
   fi
 fi
 
-# 2. Start noca-tinyasr if available (degrades honestly to text-only if absent).
+# 2. Start noca-tinyasr if available.
 if [[ "$SKIP_ASR" -eq 0 ]]; then
   if [[ -x "$ASR_BIN" && -d "$ASR_MODEL_DIR" ]]; then
     if ! pid_alive "$RUN_DIR/asr.pid"; then
-      echo "starting noca-tinyasr on $ASR_SOCK..."
+      echo "starting noca-tinyasr (ndjson=$ASR_SOCK bin=$ASR_BIN_SOCK)..."
       nohup "${ASR_CMD[@]}" >"$LOG_DIR/asr.log" 2>&1 &
       echo $! >"$RUN_DIR/asr.pid"
-      sleep 0.3
+      sleep 0.2
     fi
   else
     echo "TinyASR unavailable (bin=$ASR_BIN, models=$ASR_MODEL_DIR); bridge will report degraded text-only mode"
   fi
 fi
 
-# 2b. Start noca-neutts if available (degrades honestly to silent text-only mode if absent).
+# 2b. Start noca-neutts-native (or WASM fallback) if available.
 if [[ "$SKIP_TTS" -eq 0 ]]; then
-  if [[ -n "$NODE_BIN" && -f "$TTS_SCRIPT" && -d "$TTS_MODEL_DIR" ]]; then
+  if [[ -d "$TTS_MODEL_DIR" && ( -x "$TTS_NATIVE_BIN" || -f "$TTS_WASM_SCRIPT" ) ]]; then
     if ! pid_alive "$RUN_DIR/tts.pid"; then
-      echo "starting noca-neutts on $TTS_SOCK..."
+      echo "starting NeuTTS ($TTS_KIND, sock=$TTS_SOCK)..."
       nohup "${TTS_CMD[@]}" >"$LOG_DIR/tts.log" 2>&1 &
       echo $! >"$RUN_DIR/tts.pid"
-      sleep 0.3
+      sleep 0.2
     fi
   else
-    echo "NeuTTS unavailable (node=${NODE_BIN:-missing}, script=$TTS_SCRIPT, models=$TTS_MODEL_DIR); bridge will report degraded silent mode"
+    echo "NeuTTS unavailable (models=$TTS_MODEL_DIR); bridge will report degraded silent mode"
   fi
 fi
 
-# 3. Start bridge.
+# 3. Start pure Rust noca-dive-core bridge.
+[[ -x "$BRIDGE_BIN" ]] || { echo "missing noca-dive-core binary: $BRIDGE_BIN (run 'make build')" >&2; exit 1; }
 if ! pid_alive "$RUN_DIR/bridge.pid"; then
-  echo "starting noca-dive-bridge (socket=$BRIDGE_SOCK http=127.0.0.1:$HTTP_PORT)..."
-  PYTHONPATH="$ROOT_DIR/bridge" nohup "${BRIDGE_CMD[@]}" >"$LOG_DIR/bridge.log" 2>&1 &
+  echo "starting noca-dive-core (bin=$BRIDGE_BIN_SOCK ndjson=$BRIDGE_SOCK http=127.0.0.1:$HTTP_PORT)..."
+  nohup "${BRIDGE_CMD[@]}" >"$LOG_DIR/bridge.log" 2>&1 &
   echo $! >"$RUN_DIR/bridge.pid"
   for _ in $(seq 1 50); do
     if curl -fsS --max-time 1 "http://127.0.0.1:$HTTP_PORT/health" >/dev/null 2>&1; then
@@ -292,7 +304,7 @@ if ! pid_alive "$RUN_DIR/bridge.pid"; then
       break
     fi
     pid_alive "$RUN_DIR/bridge.pid" || { echo "bridge exited early; see $LOG_DIR/bridge.log" >&2; exit 1; }
-    sleep 0.1
+    sleep 0.05
   done
 fi
 
@@ -300,7 +312,7 @@ fi
 if [[ "$SKIP_DESKTOP" -eq 0 ]]; then
   if [[ -d "$APP_BUNDLE" ]]; then
     echo "opening $APP_BUNDLE"
-    OPEN_ARGS=(--socket "$BRIDGE_SOCK")
+    OPEN_ARGS=(--socket "$BRIDGE_SOCK" --fast-ipc --bin-socket "$BRIDGE_BIN_SOCK" --frame-shm "$FRAME_SHM" --tts-shm "$TTS_SHM")
     if [[ "$DRY_RUN" -eq 1 ]]; then
       OPEN_ARGS+=(--dry-run)
     fi

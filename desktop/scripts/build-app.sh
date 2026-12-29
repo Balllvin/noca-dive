@@ -11,7 +11,11 @@ MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 cd "${DESKTOP_DIR}"
-swift build -c "${CONFIG}"
+if [[ "${CONFIG}" == "release" ]]; then
+  swift build -c release -Xswiftc -O -Xswiftc -whole-module-optimization
+else
+  swift build -c "${CONFIG}"
+fi
 
 BIN_PATH="$(swift build -c "${CONFIG}" --show-bin-path)/NocaDive"
 if [[ ! -x "${BIN_PATH}" ]]; then

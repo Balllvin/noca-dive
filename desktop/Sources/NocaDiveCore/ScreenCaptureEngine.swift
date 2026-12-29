@@ -64,7 +64,14 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
     private var selectedDisplayId: CGDirectDisplayID?
 
     public var onFrame: FrameCallback?
+    public var onShmFrameReady: (@Sendable (NdFrameMeta) -> Void)?
     public var onError: (@Sendable (Error) -> Void)?
+
+    private var shmFrameRegion: ShmFrameRegion?
+    private let dirtyTracker = DirtyRectTracker(pixelByteTolerance: 0)
+    private var lastShmSentAt: TimeInterval = 0
+    private let shmMinIntervalSeconds: TimeInterval
+    private let shmHeartbeatSeconds: TimeInterval
 
     public init(
         maxChangedFps: Double = 4.0,
@@ -78,9 +85,19 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
             maxChangedFps: maxChangedFps,
             idleHeartbeatSeconds: idleHeartbeatSeconds
         )
+        self.shmMinIntervalSeconds = 1.0 / max(0.5, min(10.0, maxChangedFps))
+        self.shmHeartbeatSeconds = max(0.5, idleHeartbeatSeconds)
         self.jpegQuality = jpegQuality
         self.maxLongEdge = maxLongEdge
         super.init()
+    }
+
+    public func setShmFrameRegion(_ region: ShmFrameRegion?) {
+        lock.withLock {
+            shmFrameRegion = region
+            dirtyTracker.reset()
+            lastShmSentAt = 0
+        }
     }
 
     public func setExcludedWindowNumbers(_ numbers: Set<Int>) {
@@ -278,6 +295,62 @@ public final class ScreenCaptureEngine: NSObject, @unchecked Sendable {
         )
     }
 
+    /// Captures a localized unscaled Retina BGRA8 crop straight into SHM (zero PNG, zero base64).
+    public func inspectRawToShm(
+        inspectId: UInt64,
+        sourceFrameSeq: UInt64,
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        displayId: CGDirectDisplayID? = nil,
+        shm: ShmFrameRegion
+    ) async throws -> NdInspectMeta {
+        guard CGPreflightScreenCaptureAccess() else {
+            throw ScreenCaptureError.permissionDenied
+        }
+        let (filter, mapping, _) = try await ensureFilterAndMapping(displayId: displayId)
+        let rects: (sourceLogicalRect: CGRect, backingRectPx: CGRect)
+        do {
+            rects = try mapping.inspectCropRects(captureRect: CGRect(x: x, y: y, width: width, height: height))
+        } catch {
+            throw ScreenCaptureError.invalidInspectRect(String(describing: error))
+        }
+
+        let config = SCStreamConfiguration()
+        config.sourceRect = rects.sourceLogicalRect
+        config.width = max(1, Int(rects.backingRectPx.width.rounded()))
+        config.height = max(1, Int(rects.backingRectPx.height.rounded()))
+        config.scalesToFit = false
+        config.showsCursor = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        guard let cfData = image.dataProvider?.data,
+              let ptr = CFDataGetBytePtr(cfData) else {
+            throw ScreenCaptureError.encodeFailed("raw_bgra8")
+        }
+        let byteLen = CFDataGetLength(cfData)
+        let meta = NdInspectMeta(
+            inspectId: inspectId,
+            sourceFrameSeq: sourceFrameSeq,
+            displayId: mapping.displayId,
+            pixelFormat: .bgra8,
+            cropOriginXPx: UInt32(max(0, x.rounded())),
+            cropOriginYPx: UInt32(max(0, y.rounded())),
+            cropSourceWPx: UInt32(max(1, width.rounded())),
+            cropSourceHPx: UInt32(max(1, height.rounded())),
+            cropImageWPx: UInt32(image.width),
+            cropImageHPx: UInt32(image.height),
+            captureWPx: UInt32(mapping.captureWidthPx),
+            captureHPx: UInt32(mapping.captureHeightPx),
+            strideBytes: UInt32(image.bytesPerRow),
+            dataLen: UInt32(byteLen),
+            ok: 1
+        )
+        return try shm.publishInspect(pixels: ptr, byteCount: byteLen, meta: meta)
+    }
+
     private func ensureFilterAndMapping(displayId: CGDirectDisplayID?) async throws -> (SCContentFilter, CaptureMapping, Bool) {
         let cached: (SCContentFilter, CaptureMapping, Bool)? = lock.withLock {
             guard let f = activeFilter, let m = activeMapping,
@@ -387,25 +460,78 @@ extension ScreenCaptureEngine: SCStreamOutput {
     public func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen,
               sampleBuffer.isValid,
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let cgImage = makeCGImage(from: pixelBuffer) else {
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        guard let grid = FrameDiffGate.downsampleLuminanceGrid(from: cgImage) else { return }
+        let (shm, mapping, masked, quality) = lock.withLock {
+            (shmFrameRegion, activeMapping, isSelfMasked, jpegQuality)
+        }
 
-        let decision: FrameDiffGate.Decision
-        let mapping: CaptureMapping?
-        let masked: Bool
-        let quality: CGFloat
-        lock.lock()
-        decision = diffGate.evaluate(grid: grid, timestamp: now)
-        mapping = activeMapping
-        masked = isSelfMasked
-        quality = jpegQuality
-        lock.unlock()
+        // Fast zero-copy path: CVPixelBuffer -> exact dirty-rect -> POSIX SHM (zero JPEG/PNG/base64).
+        if let shm, let mapping, onShmFrameReady != nil {
+            CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            let stride = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            let byteCount = stride * height
 
+            let shouldPublish: (Bool, DirtyRect, Bool) = lock.withLock {
+                let dirty = dirtyTracker.diffAndUpdate(
+                    src: base.assumingMemoryBound(to: UInt8.self),
+                    width: width,
+                    height: height,
+                    bytesPerRow: stride
+                )
+                let elapsed = now - lastShmSentAt
+                let isInitial = lastShmSentAt == 0
+                if isInitial {
+                    lastShmSentAt = now
+                    return (true, dirty, true)
+                }
+                if !dirty.isEmpty && elapsed >= shmMinIntervalSeconds {
+                    lastShmSentAt = now
+                    return (true, dirty, dirty.width == width && dirty.height == height)
+                }
+                if elapsed >= shmHeartbeatSeconds {
+                    lastShmSentAt = now
+                    return (true, DirtyRect(x: 0, y: 0, width: 0, height: 0, changeScore: 0), false)
+                }
+                return (false, dirty, false)
+            }
+            guard shouldPublish.0 else { return }
+            do {
+                let meta = try shm.publishFrame(
+                    pixels: base,
+                    byteCount: byteCount,
+                    displayId: mapping.displayId,
+                    widthPx: width,
+                    heightPx: height,
+                    strideBytes: stride,
+                    pixelFormat: .bgra8,
+                    dirty: shouldPublish.1,
+                    mapping: mapping,
+                    isFullFrame: shouldPublish.2
+                )
+                onShmFrameReady?(meta)
+            } catch {
+                onError?(error)
+            }
+            return
+        }
+
+        // Compatibility JPEG/NDJSON path when SHM fast IPC is not attached.
+        guard let cgImage = makeCGImage(from: pixelBuffer),
+              let grid = FrameDiffGate.downsampleLuminanceGrid(from: cgImage) else {
+            return
+        }
+
+        let decision = lock.withLock {
+            diffGate.evaluate(grid: grid, timestamp: now)
+        }
         guard decision.shouldSend, let mapping else { return }
         do {
             let jpeg = try Self.encode(image: cgImage, mime: "image/jpeg", jpegQuality: quality)

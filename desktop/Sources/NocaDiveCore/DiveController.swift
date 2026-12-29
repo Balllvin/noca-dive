@@ -5,10 +5,14 @@ import Foundation
 public struct DiveLaunchOptions: Sendable {
     public var dryRun: Bool = false
     public var noAudio: Bool = false
+    public var fastIPC: Bool = false
     public var mode: DiveMode = .guide
     public var voiceMode: VoiceMode = .ptt
     public var actionSpeed: ActionSpeed = .balanced
     public var socketPath: String = BridgeClient.defaultSocketPath
+    public var binSocketPath: String = FastBinaryClient.defaultSocketPath
+    public var frameShmName: String? = ProcessInfo.processInfo.environment["NOCA_DIVE_FRAME_SHM"]
+    public var ttsShmName: String? = ProcessInfo.processInfo.environment["NOCA_DIVE_TTS_SHM"]
     public var snapshotDir: String?
     public var exitAfterSeconds: TimeInterval?
 
@@ -24,6 +28,8 @@ public struct DiveLaunchOptions: Sendable {
                 opts.dryRun = true
             case "--no-audio":
                 opts.noAudio = true
+            case "--fast-ipc":
+                opts.fastIPC = true
             case "--mode":
                 if i + 1 < arguments.count, let m = DiveMode(rawValue: arguments[i + 1].lowercased()) {
                     opts.mode = m
@@ -42,6 +48,22 @@ public struct DiveLaunchOptions: Sendable {
             case "--socket":
                 if i + 1 < arguments.count {
                     opts.socketPath = arguments[i + 1]
+                    i += 1
+                }
+            case "--bin-socket":
+                if i + 1 < arguments.count {
+                    opts.binSocketPath = arguments[i + 1]
+                    opts.fastIPC = true
+                    i += 1
+                }
+            case "--frame-shm":
+                if i + 1 < arguments.count {
+                    opts.frameShmName = arguments[i + 1]
+                    i += 1
+                }
+            case "--tts-shm":
+                if i + 1 < arguments.count {
+                    opts.ttsShmName = arguments[i + 1]
                     i += 1
                 }
             case "--snapshot-dir":
@@ -74,6 +96,9 @@ public final class DiveController: NSObject, DiveHUDDelegate {
     private let inputGuard = InputGuard()
     private let audioPlayer: AudioPlayer
     private let bridge: BridgeClient
+    private let fastClient: FastBinaryClient
+    private var frameShm: ShmFrameRegion?
+    private var ttsShm: ShmPcmRing?
     private var statusItem: NSStatusItem?
 
     private var state = HUDViewState()
@@ -90,6 +115,7 @@ public final class DiveController: NSObject, DiveHUDDelegate {
         self.overlay = OverlayWindow(mapping: mapping)
         self.audioPlayer = AudioPlayer(noAudio: options.noAudio)
         self.bridge = BridgeClient(socketPath: options.socketPath)
+        self.fastClient = FastBinaryClient(socketPath: options.binSocketPath)
         super.init()
 
         state.mode = options.mode
@@ -111,7 +137,11 @@ public final class DiveController: NSObject, DiveHUDDelegate {
         hud.show()
 
         capture.setExcludedWindowNumbers([hud.windowNumber, overlay.windowNumber])
+        attachShmIfConfigured(frameName: options.frameShmName, ttsName: options.ttsShmName)
         inputGuard.start()
+        if options.fastIPC || FileManager.default.fileExists(atPath: options.binSocketPath) {
+            fastClient.start()
+        }
         bridge.start()
 
         if let dir = options.snapshotDir {
@@ -139,8 +169,12 @@ public final class DiveController: NSObject, DiveHUDDelegate {
         confirmTimer = nil
         audioPlayer.stopBargeIn()
         inputGuard.stop()
+        fastClient.stop()
         bridge.send(type: "session.end", payload: SessionEndPayload(reason: "user_quit"))
         bridge.stop()
+        capture.setShmFrameRegion(nil)
+        frameShm = nil
+        ttsShm = nil
         Task { await capture.stop() }
         overlay.hide()
         hud.hide()
@@ -221,6 +255,29 @@ public final class DiveController: NSObject, DiveHUDDelegate {
 
         capture.onFrame = { [weak self] frame in
             Task { @MainActor in self?.handleCapturedFrame(frame) }
+        }
+        capture.onShmFrameReady = { [weak self] meta in
+            guard let self, self.fastClient.isConnected else { return }
+            self.fastClient.sendFrameReady(meta)
+        }
+        let player = self.audioPlayer
+        fastClient.onMessage = { [weak self] msg in
+            switch msg {
+            case .ttsPcmChunk(let hdr, let data):
+                // Decode/enqueue directly on the IO thread for zero main-actor jitter.
+                data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    _ = player.enqueueRawS16LE(
+                        utteranceId: "u_\(hdr.utteranceId)",
+                        ptr: base,
+                        byteCount: raw.count,
+                        sampleRate: Double(hdr.sampleRate),
+                        channels: Int(hdr.channels)
+                    )
+                }
+            default:
+                Task { @MainActor in self?.handleFastMessage(msg) }
+            }
         }
         capture.onError = { [weak self] error in
             Task { @MainActor in
@@ -340,6 +397,12 @@ public final class DiveController: NSObject, DiveHUDDelegate {
             state.ttsRate = created.tts?.rate ?? state.ttsRate
             state.ttsMuted = created.tts?.muted ?? state.ttsMuted
             state.ttsDegradedReason = created.tts?.degradedReason ?? ""
+            if let fipc = created.fastIpc {
+                attachShmIfConfigured(frameName: fipc.frameShm, ttsName: fipc.ttsShm)
+                if let binPath = fipc.binSocket, !binPath.isEmpty, !fastClient.isConnected {
+                    fastClient.start()
+                }
+            }
             audioPlayer.setRate(state.ttsRate)
             audioPlayer.setMuted(state.ttsMuted)
             state.status = .listening
@@ -609,6 +672,43 @@ public final class DiveController: NSObject, DiveHUDDelegate {
     }
 
     private func handleInspectRequest(_ req: InspectRequestPayload) {
+        if let shm = frameShm, fastClient.isConnected {
+            Task {
+                let numericId = UInt64(req.inspectId.filter(\.isNumber)) ?? UInt64(bitPattern: Int64(req.inspectId.hashValue))
+                do {
+                    let meta = try await capture.inspectRawToShm(
+                        inspectId: numericId,
+                        sourceFrameSeq: UInt64(max(0, frameCounter)),
+                        x: req.x,
+                        y: req.y,
+                        width: req.width,
+                        height: req.height,
+                        displayId: req.displayId,
+                        shm: shm
+                    )
+                    fastClient.sendInspectReady(meta)
+                } catch {
+                    let fail = NdInspectMeta(
+                        inspectId: numericId,
+                        sourceFrameSeq: UInt64(max(0, frameCounter)),
+                        displayId: req.displayId ?? mapping.displayId,
+                        cropOriginXPx: UInt32(max(0, req.x.rounded())),
+                        cropOriginYPx: UInt32(max(0, req.y.rounded())),
+                        cropSourceWPx: UInt32(max(1, req.width.rounded())),
+                        cropSourceHPx: UInt32(max(1, req.height.rounded())),
+                        cropImageWPx: 0,
+                        cropImageHPx: 0,
+                        captureWPx: UInt32(mapping.captureWidthPx),
+                        captureHPx: UInt32(mapping.captureHeightPx),
+                        strideBytes: 0,
+                        dataLen: 0,
+                        ok: 0
+                    )
+                    fastClient.sendInspectReady(fail)
+                }
+            }
+            return
+        }
         Task {
             do {
                 let crop = try await capture.inspect(x: req.x, y: req.y, width: req.width, height: req.height, displayId: req.displayId)
@@ -708,9 +808,102 @@ public final class DiveController: NSObject, DiveHUDDelegate {
         confirmTimer = nil
     }
 
+    private func attachShmIfConfigured(frameName: String?, ttsName: String?) {
+        if let frameName, !frameName.isEmpty, frameShm == nil {
+            if let region = try? ShmFrameRegion(name: frameName, create: false) {
+                frameShm = region
+                capture.setShmFrameRegion(region)
+            } else if let region = try? ShmFrameRegion(name: frameName, create: true) {
+                frameShm = region
+                capture.setShmFrameRegion(region)
+            }
+        }
+        if let ttsName, !ttsName.isEmpty, ttsShm == nil {
+            ttsShm = try? ShmPcmRing(name: ttsName, create: false)
+        }
+    }
+
+    private func handleFastMessage(_ msg: InboundFastMessage) {
+        switch msg {
+        case .jsonEvent(let ev):
+            Task { @MainActor in self.handleBridgeEvent(ev) }
+        case .ttsPcmChunk(let hdr, let data):
+            if let ring = ttsShm, hdr.generation < ring.generation { return }
+            let utt = "u_\(hdr.utteranceId)"
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                _ = audioPlayer.enqueueRawS16LE(
+                    utteranceId: utt,
+                    ptr: base,
+                    byteCount: raw.count,
+                    sampleRate: Double(hdr.sampleRate),
+                    channels: Int(hdr.channels)
+                )
+            }
+        case .ttsPcmNotify(let hdr):
+            guard let ring = ttsShm, hdr.generation >= ring.generation else { return }
+            let utt = "u_\(hdr.utteranceId)"
+            _ = ring.readAvailable(expectedGeneration: hdr.generation, maxBytes: Int(hdr.byteLen)) { ptr, count in
+                _ = audioPlayer.enqueueRawS16LE(
+                    utteranceId: utt,
+                    ptr: ptr,
+                    byteCount: count,
+                    sampleRate: Double(hdr.sampleRate),
+                    channels: Int(hdr.channels)
+                )
+            }
+        case .asrEventBin(let ev, let text):
+            Task { @MainActor in
+                switch NdAsrEventKind(rawValue: ev.kind) {
+                case .partial:
+                    self.state.micSilentWarning = ""
+                    self.state.transcriptPartial = text
+                    self.hud.applyState(self.state)
+                case .final:
+                    self.state.micSilentWarning = ""
+                    self.state.transcriptPartial = ""
+                    self.state.transcriptFinal = text
+                    self.pushAudit(eventType: "asr.final", route: "tinyasr-bin", summary: text, latencyMs: Double(ev.latencyUs) / 1000.0)
+                    self.hud.applyState(self.state)
+                case .speechStart:
+                    self.state.micSilentWarning = ""
+                    if self.state.voiceMode == .vad { self.audioPlayer.stopBargeIn() }
+                    self.state.status = .listening
+                    self.overlay.setState(status: .listening, mode: self.state.mode)
+                    self.hud.applyState(self.state)
+                case .micSilent:
+                    self.state.micSilentWarning = text.isEmpty ? "Silent mic detected. Check input or permissions." : text
+                    self.hud.applyState(self.state)
+                default:
+                    break
+                }
+            }
+        case .takeoverAbort:
+            Task { @MainActor in self.handleTakeoverAbort(.stopButton) }
+        case .unknown:
+            break
+        }
+    }
+
     private func handleTakeoverAbort(_ reason: TakeoverReason) {
         _ = executor.abortInFlight(reason: reason.wireReason)
         audioPlayer.stopBargeIn()
+        ttsShm?.bumpGenerationFlush()
+        if fastClient.isConnected {
+            let code: NdTakeoverWireCode = switch reason {
+            case .physicalMouseMove: .mouseMove
+            case .physicalKeyPress: .keypress
+            case .doubleEscape: .doubleEsc
+            case .globalShortcut: .hotkeyStop
+            case .stopButton: .hudStop
+            }
+            fastClient.sendTakeoverAbort(NdTakeoverAbort(
+                tsNs: DispatchTime.now().uptimeNanoseconds,
+                reason: code,
+                deltaPx: Float(reason.deltaPx ?? 0),
+                discardedBatchHash: UInt64(activeBatchId.hashValue & Int.max)
+            ))
+        }
         state.ttsSpeaking = false
         if let pending = state.pendingConfirm {
             clearConfirmTimer()
@@ -818,7 +1011,11 @@ public final class DiveController: NSObject, DiveHUDDelegate {
     public func hudDidSelectMode(_ mode: DiveMode) {
         state.mode = mode
         overlay.setState(status: state.status, mode: mode)
-        bridge.send(type: "session.control", payload: SessionControlPayload(action: "set_mode", value: mode.rawValue))
+        if fastClient.isConnected {
+            fastClient.sendFastCmd(NdFastCmd(opcode: mode == .guide ? .guide : .act))
+        } else {
+            bridge.send(type: "session.control", payload: SessionControlPayload(action: "set_mode", value: mode.rawValue))
+        }
         pushAudit(eventType: "mode", route: "local", summary: mode.displayName)
         hud.applyState(state)
     }
@@ -877,11 +1074,16 @@ public final class DiveController: NSObject, DiveHUDDelegate {
 
     public func hudDidClickTTSStop() {
         audioPlayer.stopBargeIn()
+        ttsShm?.bumpGenerationFlush()
         state.ttsSpeaking = false
         if state.status == .speaking {
             state.status = sessionActive ? .listening : .idle
         }
-        bridge.send(type: "session.control", payload: SessionControlPayload(action: "tts_stop"))
+        if fastClient.isConnected {
+            fastClient.sendFastCmd(NdFastCmd(opcode: .ttsStop))
+        } else {
+            bridge.send(type: "session.control", payload: SessionControlPayload(action: "tts_stop"))
+        }
         overlay.setState(status: state.status, mode: state.mode)
         hud.applyState(state)
     }

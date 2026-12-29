@@ -1,64 +1,58 @@
 # NOCA Dive
 
-Local macOS Apple Silicon real-time desktop co-pilot inspired by OpenAI Skydive. It pairs **NOCA-1.2-E2B** running on `gemma4-mac-infer` (`--spec assistant`), **Telegram TinyASR** for local voice input, **NeuTTS Mini 1** for local voice output, a Python stdlib **runtime bridge** with a two-tier synchronous safety gate, and a native Swift **ScreenCaptureKit + overlay + CGEvent** app.
+Local macOS Apple Silicon real-time desktop co-pilot inspired by OpenAI Skydive. The Phase 3 runtime uses **zero Python** on the hot path:
+
+- **`desktop/` (`NOCA Dive.app`)** — Native Swift 6.3.3 (`-O -whole-module-optimization`): ScreenCaptureKit `IOSurface` BGRA8 capture excluding its own windows, dirty-rect tracker, POSIX SHM double-buffered frame publisher, click-through overlay (`ink` primitives), `CGEvent` actuation with Guide-mode lock, `>6 px` mouse/keypress takeover abort, double-`Esc` stop, `AVAudioEngine` raw `s16le` PCM ring playback (`0.75–1.75x`), and floating HUD.
+- **`bridge-rs/` (`noca-dive-core`)** — Pure zero-dependency Rust `1.99.0` (`832 KB`, `lto="fat"`, `target-cpu=native`): `NDB2` binary socket + POSIX SHM (`NDFR`/`NDPC`), compat NDJSON socket + read-only `127.0.0.1:18220` HTTP `/health` & `/status`, zero-alloc fast-path router (`42 ns` p50), zero-alloc two-tier synchronous Safety Gate (`2.0 µs` p50), speculative voice-to-vision prefix warming, NOCA-1.2-E2B `capture_px` contract + loop detection, and dedicated background `libsqlite3` WAL ledger (`0600`, zero raw media).
+- **`asr/` (`noca-tinyasr`)** — Standalone GPL-3.0-or-later Rust subprocess (`1.2M`, NEON `dot`, `107.5x RT`): Silero VAD, Push-to-Talk default, `--bias-terms`/`set_bias`, 2 s `mic_silent` diagnostic, eager speculative partials (`40 ms`), and `NDB2`/`NDPC` zero-copy IPC.
+- **`tts-native/` (`noca-neutts-native`)** — Standalone pure C11 + Accelerate engine (`156 KB`, zero deps): mmap GGUF v3 + `MTV1`, `Q8_0` `vdotq_s32` pair kernel, overlapped `minidec`, instant PCM phrase cache (`0.085 ms` SHM hit), `NDB2` + `NDPC` ring, and `munmap` unload. Legacy Node WASM fallback stays in `tts/`.
+- **`gemma4-mac-infer`** (`perf/noca-dive-fast@6ef85e9`) — Pure C11 + Metal 4 engine serving unmodified `NOCA-1.2-E2B-UD-Q4_K_XL` + `mmproj-F16` + `assistant-Q8_0` (`--spec assistant --spec-block-len 6 --mem-budget-gb 0 --kv-type int8 --max-seq-len 0 --unix-sock`), with fixed SWA spec rollback, multimodal prefix KV cache, GPU bicubic resize + dirty-rect ViT patch cache, and `raw://latest` zero-base64 frame chat.
 
 No cloud API calls, no telemetry, no raw screen video saved to disk, and no raw mic or TTS audio saved to disk.
 
-## Components
+## Measured Phase 3 Speedups (Apple M5 Pro, Unmodified Weights)
 
-- `desktop/` — Native Swift macOS app (`NOCA Dive.app`): ScreenCaptureKit capture excluding its own windows, click-through overlay (`ink` primitives), `CGEvent` actuation with Guide-mode lock, `>6 px` mouse/keypress takeover abort, double-`Esc` stop, `AVAudioEngine` barge-in TTS playback (`0.75–1.75x`), and floating HUD.
-- `bridge/` — Zero-dependency Python 3.10+ async orchestrator (`noca-dive-bridge`): Unix domain socket NDJSON IPC (`0600`), read-only `127.0.0.1:18220` health/status, dual-route fast commands (`<5 ms`, zero VLM), NOCA-1.2-E2B prompt/tool adapter (`coordinate_scale="pixels"`), `gemma4-mac-infer` SSE client with loop detection, TinyASR context biasing + 2 s silent-mic handling, NeuTTS streaming + barge-in cancellation, two-tier safety gate with fail-closed confirmations, and SQLite metadata-only audit ledger.
-- `asr/` — Standalone Rust wrapper (`noca-tinyasr`) around Telegram TinyASR (Silero VAD, Push-to-Talk default, optional continuous VAD, `--bias-terms`/`set_bias` hotword biasing, 2 s zero-peak `mic_silent` diagnostic).
-- `tts/` — Standalone zero-dependency Node ESM daemon (`tts/bin/noca-neutts.mjs`) running NeuTTS Mini 1 WASM (`neutts-web.{mjs,wasm}`) inside a `worker_threads` worker with `SharedArrayBuffer` barge-in `stop` and 60 s idle `worker.terminate()` memory release.
-- `scripts/start-noca-dive.sh` — One-command launcher with `--dry-run`, `--skip-model`, `--skip-asr`, `--skip-tts`, `--no-audio`, `--skip-desktop`, `--status`, and `--stop`.
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the data flow diagram, Skydive comparison, native NOCA harness relationship, and security model. See [bridge/PROTOCOL.md](bridge/PROTOCOL.md), [asr/PROTOCOL.md](asr/PROTOCOL.md), and [tts/PROTOCOL.md](tts/PROTOCOL.md) for the IPC wire contracts, and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for exact licenses and SHA-256 provenance.
+| Stage | BEFORE (Phase 2) | AFTER (Phase 3 Native) | Speedup |
+|---|---:|---:|---:|
+| Desktop capture -> bridge frame | `1.383 ms` (JPEG + b64) | **`0.154 ms`** (dirty diff + SHM BGRA8) | **`8.4×`** |
+| Desktop audio enqueue (`--no-audio`) | `9.42 µs` (JSON + b64) | **`0.05 µs`** (SHM raw `s16le`) | **`201×`** |
+| Bridge fast-path command router | `1.06 µs` (Python) | **`0.042 µs`** p50 (`0.084 µs` p99, Rust) | **`25×`** |
+| TinyASR `long.wav` (`11.6 s`) / `NDB2` p99 | `120.25 ms` / `86.5 µs` | **`107.38 ms`** (`107.5× RT`) / **`35.2 µs`** | **`1.12×` / `2.46×`** |
+| NeuTTS cold load / warm TTFA | `109.7 ms` / `226.8 ms` | **`25.47 ms`** / **`27.15 ms`** (`0.085 ms` cache) | **`4.3×` / `8.4×`** |
+| NeuTTS RTF / loaded RSS | `0.319–0.409` / `563.7 MiB` | **`0.0301`** (`33.2× RT`) / **`47.77 MB`** | **`10.6×` / `11.8×`** |
+| `NOCA-1.2-E2B` decode (`6` prompts) | `122.7 tok/s` (`none`) | **`224.2 tok/s`** (`assistant B=6`) | **`1.83×`** |
+| `NOCA-1.2-E2B` repeat turn TTFT / total | `627.4 / 1,391.9 ms` | **`26.9 / 415.9 ms`** | **`23.4×` / `3.34×`** |
+| `NOCA-1.2-E2B` new screen TTFT / total (`NDB2`) | `755.8 / 1,520 ms` | **`160.0 / 552.3 ms`** | **`4.72×` / `2.75×`** |
 
 ## Quickstart
 
 ```bash
-# Check wiring without starting daemons
 ./scripts/start-noca-dive.sh --dry-run
-
-# Build all present components and run tests
 make build
 make test
-
-# Package NOCA Dive.app and start the stack
+make bench
 make bundle
 make run
-
-# Inspect or stop running services
 make status
 make stop
 ```
 
-`start-noca-dive.sh` expects the canonical local model files:
-
-- Engine: `/Users/alvin/src/gemma4-mac-infer/build/gemma4-mac-infer`
+Expected local model files:
+- Engine: `/Users/alvin/src/gemma4-mac-infer/build/gemma4-mac-infer` (`perf/noca-dive-fast`)
 - Model: `/Users/alvin/src/noca-1.1/train/runs/noca12_polish_export/NOCA-1.2-E2B-UD-Q4_K_XL.gguf`
 - Vision projector: `/Users/alvin/src/noca-1.1/train/runs/noca12_polish_export/mmproj-NOCA-1.2-E2B-F16.gguf`
 - Assistant drafter: `/Users/alvin/src/noca-1.1/train/runs/noca12_assistant_export/NOCA-1.2-E2B-assistant-Q8_0.gguf`
-- TinyASR models: `/Users/alvin/models/tinyasr/` (if missing, the bridge reports `asr.error` and stays usable in text-only mode; it never falls back to Whisper or macOS Dictation)
-- NeuTTS Mini 1 models: `/Users/alvin/models/neutts-mini-1/` (`amelia.mtv` and `oscar.mtv` CC0 default voices; if missing, the bridge reports `tts.error` and stays usable silently without calling cloud TTS or macOS `say`)
+- TinyASR models: `/Users/alvin/models/tinyasr/`
+- NeuTTS Mini 1 models: `/Users/alvin/models/neutts-mini-1/`
 
 ## macOS Permissions
 
-Grant these in System Settings -> Privacy & Security (Full Disk Access is not required):
-
-1. **Screen Recording** — lets ScreenCaptureKit stream frames while excluding NOCA Dive's own HUD and overlay windows.
-2. **Accessibility** — lets `CGEvent` move/click/type in Act mode and lets the physical input monitor trigger instant takeover aborts.
+1. **Screen Recording** — lets ScreenCaptureKit capture the display while excluding NOCA Dive's own HUD and overlay windows.
+2. **Accessibility** — lets `CGEvent` act in Act mode and lets the physical input monitor abort immediately on takeover.
 3. **Microphone** — optional; needed only for TinyASR voice input.
 
-## License Boundaries (TinyASR GPL-3.0 & NeuTTS Open License v1.1)
+## License Boundaries
 
-- **Telegram TinyASR** is licensed under **GPL-3.0-or-later** (with Section 7 app-store exception) and lives exclusively inside the standalone `asr/` Rust binary (`noca-tinyasr`).
-- **NeuTTS Mini 1** is licensed under **NeuTTS Open License v1.1** (Neuphonic Limited, 22 Dec 2026) — free for research and commercial use up to **US$1,000,000 annual revenue** (commercial use above US$1M requires a separate license). Default English voices `amelia` and `oscar` are **CC0-1.0**; the 18 multilingual catalog voices are **CC-BY-4.0**.
-- Both run as standalone subprocesses communicating strictly over `0600` Unix domain socket NDJSON IPC. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), `asr/THIRD_PARTY_NOTICES.md`, and `tts/THIRD_PARTY_NOTICES.md` for full terms and SHA-256 digests.
-
-## Honest Limits and Latency
-
-- **Local 2B model ceiling:** NOCA-1.2-E2B (`UD-Q4_K_XL`, `~5.33 bpw`) runs with `--spec assistant` (`Q8_0` drafter) by default because live multimodal verification showed `--spec ngram` and `--spec ngram+assistant` corrupt tool-call JSON and pixel coordinates on `gemma4-mac-infer`, whereas `--spec assistant` matches `--spec none` (`~1.4–2.1 s` end-to-end multimodal click turn, `~103–124 ms` vision encode at `560`/`1120` soft tokens). Set `NOCA_SPEC_MODE` only if testing newer engine builds.
-- **Fast commands:** Unambiguous commands (`scroll up/down`, `stop`, `pause`, `resume`, `mute`, `unmute`, `guide mode`, `act mode`, `clear annotations`, `speed fast|balanced|deliberate`) bypass the model completely and dispatch in under `5 ms`. App-launch phrases (`open <app>`) stay on the model route rather than executing shell `open`.
-- **Single-screen supervision:** Start in Guide mode before granting Act mode. High-stakes actions trigger a fail-closed confirmation prompt; timeout, disconnect, or mouse/key takeover always rejects execution.
-- **No media persistence:** Screen frames live only in RAM (latest-frame overwrite slot; stale frames are dropped). SQLite (`~/.local/state/noca-dive/audit.sqlite3`, mode `0600`) stores only transcript summaries, action metadata, confirmation decisions, and latency figures.
+- **Telegram TinyASR** (`asr/`): **GPL-3.0-or-later** (Section 7 app-store exception), isolated behind a standalone subprocess IPC boundary.
+- **NeuTTS Mini 1** (`tts-native/` + `tts/`): **NeuTTS Open License v1.1** (free for research and commercial use up to **US$1,000,000 annual revenue**; separate license above US$1M). Default English voices `amelia` and `oscar` are **CC0-1.0**; 18 multilingual catalog voices are **CC-BY-4.0**.
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [bridge-rs/FAST_PROTOCOL.md](bridge-rs/FAST_PROTOCOL.md), [bridge/PROTOCOL.md](bridge/PROTOCOL.md), [asr/PROTOCOL.md](asr/PROTOCOL.md), and [tts/PROTOCOL.md](tts/PROTOCOL.md).

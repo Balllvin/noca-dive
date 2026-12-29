@@ -1,7 +1,10 @@
 use crate::audio::TARGET_SAMPLE_RATE;
+use crate::binproto::{
+    ASR_BIN_FINAL, ASR_BIN_MIC_SILENT, ASR_BIN_PARTIAL, ASR_BIN_SPEECH_END, ASR_BIN_SPEECH_START,
+    stability_q16_from_prefix, stability_q16_from_prob,
+};
 use crate::protocol::{BiasConfig, VoiceMode, WordTimestamp};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tinyasr::lid::Model as LidModel;
@@ -12,6 +15,68 @@ const PRE_ROLL_SAMPLES: usize = 10 * VAD_CHUNK_SAMPLES; // 320 ms
 // Matches Crystal stt.ts RAW_FALLBACK_SAMPLES = 2 * 16_000 and maxPeak < 0.001.
 pub const DEAD_MIC_SAMPLES: u64 = 2 * TARGET_SAMPLE_RATE as u64;
 pub const DEAD_MIC_PEAK_THRESHOLD: f32 = 0.001;
+pub const DEFAULT_PARTIAL_MIN_INTERVAL_MS: u64 = 40;
+
+#[derive(Debug, Clone)]
+pub struct BinMeta {
+    pub bin_kind: u16,
+    pub urgent: bool,
+    pub utterance_id: u64,
+    pub latency_us: u32,
+    pub stability_q16: u16,
+    pub stable_bytes: u16,
+    pub text: String,
+    pub words: Option<Vec<WordTimestamp>>,
+}
+
+struct PreRollRing {
+    buf: [f32; PRE_ROLL_SAMPLES],
+    head: usize,
+    len: usize,
+}
+
+impl Default for PreRollRing {
+    fn default() -> Self {
+        Self {
+            buf: [0.0; PRE_ROLL_SAMPLES],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+impl PreRollRing {
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    fn push_slice(&mut self, samples: &[f32]) {
+        for &s in samples {
+            if self.len < PRE_ROLL_SAMPLES {
+                let idx = (self.head + self.len) % PRE_ROLL_SAMPLES;
+                self.buf[idx] = s;
+                self.len += 1;
+            } else {
+                self.buf[self.head] = s;
+                self.head = (self.head + 1) % PRE_ROLL_SAMPLES;
+            }
+        }
+    }
+
+    fn drain_into(&mut self, out: &mut Vec<f32>) {
+        out.clear();
+        if self.len == 0 {
+            return;
+        }
+        let first = self.len.min(PRE_ROLL_SAMPLES - self.head);
+        out.extend_from_slice(&self.buf[self.head..self.head + first]);
+        if first < self.len {
+            out.extend_from_slice(&self.buf[..self.len - first]);
+        }
+        self.clear();
+    }
+}
 
 #[derive(Debug, Default)]
 struct DeadMicMonitor {
@@ -58,6 +123,7 @@ pub struct EngineConfig {
     pub vad_threshold: f32,
     pub vad_off_threshold: f32,
     pub silence_hangover_ms: u64,
+    pub partial_min_interval_ms: u64,
     pub bias: BiasConfig,
 }
 
@@ -65,6 +131,7 @@ pub struct EngineConfig {
 pub struct EmittedEvent {
     pub event_type: &'static str,
     pub payload: Value,
+    pub bin: Option<BinMeta>,
 }
 
 pub struct LoadedModels {
@@ -239,6 +306,7 @@ impl LoadedModels {
                             "prob": round3(prob),
                             "timestamp_ms": ts_ms,
                         }),
+                        bin: None,
                     });
                 }
             } else if prob <= off_threshold {
@@ -253,6 +321,7 @@ impl LoadedModels {
                             "prob": round3(prob),
                             "timestamp_ms": ts_ms,
                         }),
+                        bin: None,
                     });
                 }
             } else {
@@ -269,6 +338,7 @@ impl LoadedModels {
                     "prob": 0.0,
                     "timestamp_ms": ts_ms,
                 }),
+                bin: None,
             });
         }
         events
@@ -276,12 +346,17 @@ impl LoadedModels {
 }
 
 struct LiveUtterance<'m> {
+    id_num: u64,
     id: String,
     lang: String,
     session: Option<Session<'m>>,
     pending_lid_audio: Vec<f32>,
     committed: Vec<Word>,
+    prev_words: Vec<String>,
     last_partial_text: String,
+    last_stable_bytes: usize,
+    last_partial_at: Option<Instant>,
+    partial_seq: u64,
     started_at: Instant,
     audio_samples: u64,
     decode_secs: f64,
@@ -296,14 +371,17 @@ pub struct AsrPipeline<'m> {
     pub vad_threshold: f32,
     pub vad_off_threshold: f32,
     pub silence_hangover_ms: u64,
+    pub partial_min_interval_ms: u64,
     pub bias: BiasConfig,
     pub ptt_active: bool,
 
     vad_state: VadState,
-    vad_buf: Vec<f32>,
+    vad_buf: [f32; VAD_CHUNK_SAMPLES],
+    vad_buf_len: usize,
     vad_in_speech: bool,
     vad_silence_samples: usize,
-    pre_roll: VecDeque<f32>,
+    pre_roll: PreRollRing,
+    roll_scratch: Vec<f32>,
     stream_samples_seen: u64,
     dead_mic: DeadMicMonitor,
     utterance_seq: u64,
@@ -321,13 +399,16 @@ impl<'m> AsrPipeline<'m> {
             vad_threshold: cfg.vad_threshold,
             vad_off_threshold: cfg.vad_off_threshold,
             silence_hangover_ms: cfg.silence_hangover_ms,
+            partial_min_interval_ms: cfg.partial_min_interval_ms,
             bias: cfg.bias.clone(),
             ptt_active: false,
             vad_state: VadState::new(),
-            vad_buf: Vec::new(),
+            vad_buf: [0.0; VAD_CHUNK_SAMPLES],
+            vad_buf_len: 0,
             vad_in_speech: false,
             vad_silence_samples: 0,
-            pre_roll: VecDeque::with_capacity(PRE_ROLL_SAMPLES),
+            pre_roll: PreRollRing::default(),
+            roll_scratch: Vec::with_capacity(PRE_ROLL_SAMPLES),
             stream_samples_seen: 0,
             dead_mic: DeadMicMonitor::default(),
             utterance_seq: 0,
@@ -351,6 +432,7 @@ impl<'m> AsrPipeline<'m> {
             "vad_threshold": round3(self.vad_threshold),
             "vad_off_threshold": round3(self.vad_off_threshold),
             "silence_hangover_ms": self.silence_hangover_ms,
+            "partial_min_interval_ms": self.partial_min_interval_ms,
             "bias_terms_count": self.bias.terms.len(),
             "bias_score": round2(effective_bias_score(self.bias.score) as f64),
             "tinylid_loaded": self.loaded.lid.is_some(),
@@ -376,6 +458,7 @@ impl<'m> AsrPipeline<'m> {
             "vad_threshold": round3(self.vad_threshold),
             "vad_off_threshold": round3(self.vad_off_threshold),
             "silence_hangover_ms": self.silence_hangover_ms,
+            "partial_min_interval_ms": self.partial_min_interval_ms,
             "bias_terms_count": self.bias.terms.len(),
             "bias_score": round2(effective_bias_score(self.bias.score) as f64),
             "in_speech": self.vad_in_speech,
@@ -393,6 +476,7 @@ impl<'m> AsrPipeline<'m> {
         vec![EmittedEvent {
             event_type: "asr.state",
             payload: self.state_payload(),
+            bin: None,
         }]
     }
 
@@ -411,6 +495,7 @@ impl<'m> AsrPipeline<'m> {
             return Ok(vec![EmittedEvent {
                 event_type: "asr.state",
                 payload: self.state_payload(),
+                bin: None,
             }]);
         }
         self.reset_vad_state();
@@ -419,6 +504,7 @@ impl<'m> AsrPipeline<'m> {
         Ok(vec![EmittedEvent {
             event_type: "asr.state",
             payload: self.state_payload(),
+            bin: None,
         }])
     }
 
@@ -428,20 +514,14 @@ impl<'m> AsrPipeline<'m> {
             out.push(EmittedEvent {
                 event_type: "asr.state",
                 payload: self.state_payload(),
+                bin: None,
             });
             return out;
         }
         self.ptt_active = false;
         if self.vad_in_speech {
             self.vad_in_speech = false;
-            out.push(EmittedEvent {
-                event_type: "asr.vad",
-                payload: json!({
-                    "event": "speech_end",
-                    "prob": 0.0,
-                    "timestamp_ms": self.stream_ms(),
-                }),
-            });
+            out.push(vad_event(false, 0.0, self.stream_ms(), self.current_utt_id()));
         }
         if let Some(ev) = self.finish_utterance(true) {
             out.push(ev);
@@ -450,6 +530,7 @@ impl<'m> AsrPipeline<'m> {
         out.push(EmittedEvent {
             event_type: "asr.state",
             payload: self.state_payload(),
+            bin: None,
         });
         out
     }
@@ -460,6 +541,7 @@ impl<'m> AsrPipeline<'m> {
             out.push(EmittedEvent {
                 event_type: "asr.state",
                 payload: self.state_payload(),
+                bin: None,
             });
             return out;
         }
@@ -469,14 +551,7 @@ impl<'m> AsrPipeline<'m> {
             self.ptt_active = false;
             if self.vad_in_speech {
                 self.vad_in_speech = false;
-                out.push(EmittedEvent {
-                    event_type: "asr.vad",
-                    payload: json!({
-                        "event": "speech_end",
-                        "prob": 0.0,
-                        "timestamp_ms": self.stream_ms(),
-                    }),
-                });
+                out.push(vad_event(false, 0.0, self.stream_ms(), self.current_utt_id()));
             }
             if let Some(ev) = self.finish_utterance(emit_empty) {
                 out.push(ev);
@@ -486,6 +561,7 @@ impl<'m> AsrPipeline<'m> {
         out.push(EmittedEvent {
             event_type: "asr.state",
             payload: self.state_payload(),
+            bin: None,
         });
         out
     }
@@ -521,14 +597,7 @@ impl<'m> AsrPipeline<'m> {
             self.ptt_active = false;
             if self.vad_in_speech {
                 self.vad_in_speech = false;
-                out.push(EmittedEvent {
-                    event_type: "asr.vad",
-                    payload: json!({
-                        "event": "speech_end",
-                        "prob": 0.0,
-                        "timestamp_ms": self.stream_ms(),
-                    }),
-                });
+                out.push(vad_event(false, 0.0, self.stream_ms(), self.current_utt_id()));
             }
             if let Some(ev) = self.finish_utterance(emit_empty) {
                 out.push(ev);
@@ -549,6 +618,7 @@ impl<'m> AsrPipeline<'m> {
         out.push(EmittedEvent {
             event_type: "asr.state",
             payload: self.state_payload(),
+            bin: None,
         });
         Ok(out)
     }
@@ -562,13 +632,24 @@ impl<'m> AsrPipeline<'m> {
             VoiceMode::Vad => self.push_vad_audio(samples),
         };
         if let Some((peak, duration_ms)) = self.dead_mic.observe(samples) {
+            let msg = "Microphone captured 2.0 s of near-zero audio (peak < 0.001). Check macOS Microphone permission, input device selection, or hardware mute.";
             out.push(EmittedEvent {
                 event_type: "asr.error",
                 payload: json!({
                     "code": "mic_silent",
-                    "message": "Microphone captured 2.0 s of near-zero audio (peak < 0.001). Check macOS Microphone permission, input device selection, or hardware mute.",
+                    "message": msg,
                     "peak": round4(peak as f64),
                     "duration_ms": duration_ms,
+                }),
+                bin: Some(BinMeta {
+                    bin_kind: ASR_BIN_MIC_SILENT,
+                    urgent: true,
+                    utterance_id: self.current_utt_id(),
+                    latency_us: (duration_ms.min(u32::MAX as u64 / 1000) * 1000) as u32,
+                    stability_q16: stability_q16_from_prob(peak),
+                    stable_bytes: 0,
+                    text: msg.to_owned(),
+                    words: None,
                 }),
             });
         }
@@ -580,14 +661,7 @@ impl<'m> AsrPipeline<'m> {
         let emit_empty = self.ptt_active;
         if self.vad_in_speech {
             self.vad_in_speech = false;
-            out.push(EmittedEvent {
-                event_type: "asr.vad",
-                payload: json!({
-                    "event": "speech_end",
-                    "prob": 0.0,
-                    "timestamp_ms": self.stream_ms(),
-                }),
-            });
+            out.push(vad_event(false, 0.0, self.stream_ms(), self.current_utt_id()));
         }
         if let Some(ev) = self.finish_utterance(emit_empty) {
             out.push(ev);
@@ -597,40 +671,40 @@ impl<'m> AsrPipeline<'m> {
         out
     }
 
+    fn current_utt_id(&self) -> u64 {
+        self.live.as_ref().map_or(self.utterance_seq, |l| l.id_num)
+    }
+
+    /// Zero-alloc fixed staging buffer feeds exact 512-sample chunks to Silero VAD.
     fn push_ptt_audio(&mut self, samples: &[f32]) -> Vec<EmittedEvent> {
         let mut out = Vec::new();
-        self.vad_buf.extend_from_slice(samples);
-        while self.vad_buf.len() >= VAD_CHUNK_SAMPLES {
-            let chunk: Vec<f32> = self.vad_buf.drain(..VAD_CHUNK_SAMPLES).collect();
-            self.stream_samples_seen += VAD_CHUNK_SAMPLES as u64;
-            let prob = self.loaded.vad.chunk(&mut self.vad_state, &chunk);
-            if !self.vad_in_speech && prob >= self.vad_threshold {
-                self.vad_in_speech = true;
-                self.vad_silence_samples = 0;
-                out.push(EmittedEvent {
-                    event_type: "asr.vad",
-                    payload: json!({
-                        "event": "speech_start",
-                        "prob": round3(prob),
-                        "timestamp_ms": self.stream_ms(),
-                    }),
-                });
-            } else if self.vad_in_speech && prob <= self.vad_off_threshold {
-                self.vad_silence_samples += VAD_CHUNK_SAMPLES;
-                if self.vad_silence_samples >= self.hangover_samples() {
-                    self.vad_in_speech = false;
+        let hangover = self.hangover_samples();
+        let mut pos = 0;
+        while pos < samples.len() {
+            let need = VAD_CHUNK_SAMPLES - self.vad_buf_len;
+            let take = need.min(samples.len() - pos);
+            self.vad_buf[self.vad_buf_len..self.vad_buf_len + take]
+                .copy_from_slice(&samples[pos..pos + take]);
+            self.vad_buf_len += take;
+            pos += take;
+            if self.vad_buf_len == VAD_CHUNK_SAMPLES {
+                self.vad_buf_len = 0;
+                self.stream_samples_seen += VAD_CHUNK_SAMPLES as u64;
+                let prob = self.loaded.vad.chunk(&mut self.vad_state, &self.vad_buf);
+                if !self.vad_in_speech && prob >= self.vad_threshold {
+                    self.vad_in_speech = true;
                     self.vad_silence_samples = 0;
-                    out.push(EmittedEvent {
-                        event_type: "asr.vad",
-                        payload: json!({
-                            "event": "speech_end",
-                            "prob": round3(prob),
-                            "timestamp_ms": self.stream_ms(),
-                        }),
-                    });
+                    out.push(vad_event(true, prob, self.stream_ms(), self.current_utt_id()));
+                } else if self.vad_in_speech && prob <= self.vad_off_threshold {
+                    self.vad_silence_samples += VAD_CHUNK_SAMPLES;
+                    if self.vad_silence_samples >= hangover {
+                        self.vad_in_speech = false;
+                        self.vad_silence_samples = 0;
+                        out.push(vad_event(false, prob, self.stream_ms(), self.current_utt_id()));
+                    }
+                } else if self.vad_in_speech {
+                    self.vad_silence_samples = 0;
                 }
-            } else if self.vad_in_speech {
-                self.vad_silence_samples = 0;
             }
         }
         self.feed_live_samples(samples, &mut out);
@@ -640,55 +714,49 @@ impl<'m> AsrPipeline<'m> {
     fn push_vad_audio(&mut self, samples: &[f32]) -> Vec<EmittedEvent> {
         let mut out = Vec::new();
         let hangover = self.hangover_samples();
-        self.vad_buf.extend_from_slice(samples);
-        while self.vad_buf.len() >= VAD_CHUNK_SAMPLES {
-            let chunk: Vec<f32> = self.vad_buf.drain(..VAD_CHUNK_SAMPLES).collect();
+        let mut pos = 0;
+        while pos < samples.len() {
+            let need = VAD_CHUNK_SAMPLES - self.vad_buf_len;
+            let take = need.min(samples.len() - pos);
+            self.vad_buf[self.vad_buf_len..self.vad_buf_len + take]
+                .copy_from_slice(&samples[pos..pos + take]);
+            self.vad_buf_len += take;
+            pos += take;
+            if self.vad_buf_len < VAD_CHUNK_SAMPLES {
+                continue;
+            }
+            self.vad_buf_len = 0;
             self.stream_samples_seen += VAD_CHUNK_SAMPLES as u64;
-            let prob = self.loaded.vad.chunk(&mut self.vad_state, &chunk);
+            let prob = self.loaded.vad.chunk(&mut self.vad_state, &self.vad_buf);
             if !self.vad_in_speech {
-                for &s in &chunk {
-                    if self.pre_roll.len() >= PRE_ROLL_SAMPLES {
-                        self.pre_roll.pop_front();
-                    }
-                    self.pre_roll.push_back(s);
-                }
+                self.pre_roll.push_slice(&self.vad_buf);
                 if prob >= self.vad_threshold {
                     self.vad_in_speech = true;
                     self.vad_silence_samples = 0;
-                    out.push(EmittedEvent {
-                        event_type: "asr.vad",
-                        payload: json!({
-                            "event": "speech_start",
-                            "prob": round3(prob),
-                            "timestamp_ms": self.stream_ms(),
-                        }),
-                    });
                     if let Err(e) = self.start_utterance() {
                         out.push(EmittedEvent {
                             event_type: "asr.error",
                             payload: crate::protocol::error_payload("decode_error", e),
+                            bin: None,
                         });
                         self.vad_in_speech = false;
                         continue;
                     }
-                    let roll: Vec<f32> = self.pre_roll.drain(..).collect();
+                    out.push(vad_event(true, prob, self.stream_ms(), self.current_utt_id()));
+                    let mut roll = std::mem::take(&mut self.roll_scratch);
+                    self.pre_roll.drain_into(&mut roll);
                     self.feed_live_samples(&roll, &mut out);
+                    self.roll_scratch = roll;
                 }
             } else {
+                let chunk = self.vad_buf;
                 self.feed_live_samples(&chunk, &mut out);
                 if prob <= self.vad_off_threshold {
                     self.vad_silence_samples += VAD_CHUNK_SAMPLES;
                     if self.vad_silence_samples >= hangover {
                         self.vad_in_speech = false;
                         self.vad_silence_samples = 0;
-                        out.push(EmittedEvent {
-                            event_type: "asr.vad",
-                            payload: json!({
-                                "event": "speech_end",
-                                "prob": round3(prob),
-                                "timestamp_ms": self.stream_ms(),
-                            }),
-                        });
+                        out.push(vad_event(false, prob, self.stream_ms(), self.current_utt_id()));
                         if let Some(ev) = self.finish_utterance(false) {
                             out.push(ev);
                         }
@@ -703,7 +771,8 @@ impl<'m> AsrPipeline<'m> {
 
     fn start_utterance(&mut self) -> Result<(), String> {
         self.utterance_seq += 1;
-        let id = format!("utt_{}", self.utterance_seq);
+        let id_num = self.utterance_seq;
+        let id = format!("utt_{id_num}");
         let auto = self.language.eq_ignore_ascii_case("auto");
         let (session, lang) = if auto {
             (None, "auto".to_owned())
@@ -714,12 +783,17 @@ impl<'m> AsrPipeline<'m> {
             (Some(s), resolved)
         };
         self.live = Some(LiveUtterance {
+            id_num,
             id,
             lang,
             session,
             pending_lid_audio: Vec::new(),
             committed: Vec::new(),
+            prev_words: Vec::new(),
             last_partial_text: String::new(),
+            last_stable_bytes: 0,
+            last_partial_at: None,
+            partial_seq: 0,
             started_at: Instant::now(),
             audio_samples: 0,
             decode_secs: 0.0,
@@ -728,6 +802,7 @@ impl<'m> AsrPipeline<'m> {
     }
 
     fn feed_live_samples(&mut self, samples: &[f32], out: &mut Vec<EmittedEvent>) {
+        let min_interval = self.partial_min_interval_ms;
         let Some(live) = self.live.as_mut() else {
             return;
         };
@@ -745,6 +820,7 @@ impl<'m> AsrPipeline<'m> {
                     out.push(EmittedEvent {
                         event_type: "asr.error",
                         payload: crate::protocol::error_payload("decode_error", e),
+                        bin: None,
                     });
                     return;
                 }
@@ -763,12 +839,13 @@ impl<'m> AsrPipeline<'m> {
                     let events = s.push(&buf);
                     live.decode_secs += t0.elapsed().as_secs_f64();
                     live.session = Some(s);
-                    emit_session_events(live, events, out);
+                    emit_session_events(live, events, min_interval, out);
                 }
                 Err(e) => {
                     out.push(EmittedEvent {
                         event_type: "asr.error",
                         payload: crate::protocol::error_payload("decode_error", e),
+                        bin: None,
                     });
                 }
             }
@@ -780,7 +857,7 @@ impl<'m> AsrPipeline<'m> {
         let t0 = Instant::now();
         let events = session.push(samples);
         live.decode_secs += t0.elapsed().as_secs_f64();
-        emit_session_events(live, events, out);
+        emit_session_events(live, events, min_interval, out);
     }
 
     fn finish_utterance(&mut self, emit_empty: bool) -> Option<EmittedEvent> {
@@ -795,7 +872,7 @@ impl<'m> AsrPipeline<'m> {
                     let evs = s.push(&buf);
                     live.decode_secs += t0.elapsed().as_secs_f64();
                     let mut dummy = Vec::new();
-                    emit_session_events(&mut live, evs, &mut dummy);
+                    emit_session_events(&mut live, evs, 0, &mut dummy);
                     live.session = Some(s);
                 }
             }
@@ -807,7 +884,9 @@ impl<'m> AsrPipeline<'m> {
             live.decode_secs += t0.elapsed().as_secs_f64();
             apply_commit_events(&mut live.committed, evs);
         }
-        let finish_ms = finish_t0.elapsed().as_secs_f64() * 1000.0;
+        let finish_elapsed = finish_t0.elapsed();
+        let finish_ms = finish_elapsed.as_secs_f64() * 1000.0;
+        let finish_us = finish_elapsed.as_micros().min(u32::MAX as u128) as u32;
         let text = format_words(&live.committed);
         if text.is_empty() && !emit_empty {
             return None;
@@ -819,17 +898,29 @@ impl<'m> AsrPipeline<'m> {
         } else {
             0.0
         };
+        let words = words_to_timestamps(&live.committed);
+        let text_len = text.len().min(u16::MAX as usize) as u16;
         Some(EmittedEvent {
             event_type: "asr.final",
             payload: json!({
                 "utterance_id": live.id,
                 "text": text,
                 "language": live.lang,
-                "words": words_to_timestamps(&live.committed),
+                "words": words,
                 "audio_ms": round2(audio_ms),
                 "decode_ms": round2(decode_ms),
                 "rtf": round4(rtf),
                 "latency_ms": round2(finish_ms),
+            }),
+            bin: Some(BinMeta {
+                bin_kind: ASR_BIN_FINAL,
+                urgent: false,
+                utterance_id: live.id_num,
+                latency_us: finish_us,
+                stability_q16: if text.is_empty() { 0 } else { u16::MAX },
+                stable_bytes: text_len,
+                text,
+                words: Some(words),
             }),
         })
     }
@@ -853,11 +944,33 @@ impl<'m> AsrPipeline<'m> {
 
     fn reset_vad_state(&mut self) {
         self.vad_state = VadState::new();
-        self.vad_buf.clear();
+        self.vad_buf_len = 0;
         self.vad_in_speech = false;
         self.vad_silence_samples = 0;
         self.pre_roll.clear();
         self.dead_mic.reset();
+    }
+}
+
+fn vad_event(is_start: bool, prob: f32, timestamp_ms: u64, utterance_id: u64) -> EmittedEvent {
+    let event = if is_start { "speech_start" } else { "speech_end" };
+    EmittedEvent {
+        event_type: "asr.vad",
+        payload: json!({
+            "event": event,
+            "prob": round3(prob),
+            "timestamp_ms": timestamp_ms,
+        }),
+        bin: Some(BinMeta {
+            bin_kind: if is_start { ASR_BIN_SPEECH_START } else { ASR_BIN_SPEECH_END },
+            urgent: is_start,
+            utterance_id,
+            latency_us: (timestamp_ms.min(u32::MAX as u64 / 1000) * 1000) as u32,
+            stability_q16: stability_q16_from_prob(prob),
+            stable_bytes: 0,
+            text: String::new(),
+            words: None,
+        }),
     }
 }
 
@@ -907,8 +1020,42 @@ fn apply_bias_to_transcription(tr: &mut Transcription<'_>, bias: &BiasConfig) {
     }
 }
 
-fn emit_session_events(live: &mut LiveUtterance<'_>, events: Vec<Event>, out: &mut Vec<EmittedEvent>) {
-    let mut partial_words: Option<Vec<Word>> = None;
+/// Compute word-aligned stable prefix length (UTF-8 bytes into `text`) from:
+/// - `committed_count`: permanently frozen words from `Event::Commit`
+/// - `open_count`: full-context second-pass words (`committed + open`)
+/// - `prev_words`: words emitted in the previous partial
+/// Returns `(stable_prefix, unstable_tail, stable_bytes, is_stable)`.
+pub fn compute_stable_prefix(
+    words: &[Word],
+    committed_count: usize,
+    open_count: usize,
+    prev_words: &[String],
+) -> (String, String, usize, bool) {
+    let lcp = words
+        .iter()
+        .zip(prev_words.iter())
+        .take_while(|(w, p)| w.text == p.as_str())
+        .count();
+    let stable_count = committed_count.max(lcp).min(open_count.max(committed_count)).min(words.len());
+    let stable_prefix = format_words(&words[..stable_count]);
+    let full = format_words(words);
+    let stable_bytes = if full.starts_with(&stable_prefix) {
+        stable_prefix.len()
+    } else {
+        0
+    };
+    let unstable_tail = full[stable_bytes..].trim_start().to_owned();
+    let is_stable = !full.is_empty() && unstable_tail.is_empty() && lcp >= words.len().min(prev_words.len()) && words.len() == prev_words.len();
+    (stable_prefix, unstable_tail, stable_bytes, is_stable)
+}
+
+fn emit_session_events(
+    live: &mut LiveUtterance<'_>,
+    events: Vec<Event>,
+    min_interval_ms: u64,
+    out: &mut Vec<EmittedEvent>,
+) {
+    let mut partial_data: Option<(Vec<Word>, usize, usize)> = None;
     for ev in events {
         match ev {
             Event::Commit(ws) => {
@@ -918,28 +1065,71 @@ fn emit_session_events(live: &mut LiveUtterance<'_>, events: Vec<Event>, out: &m
                 live.committed = ws;
             }
             Event::Partial { open, tail } => {
+                let committed_count = live.committed.len();
+                let open_count = committed_count + open.len();
                 let mut combined = live.committed.clone();
                 combined.extend(open);
                 combined.extend(tail);
-                partial_words = Some(combined);
+                partial_data = Some((combined, committed_count, open_count));
             }
             Event::Eou { .. } => {}
         }
     }
-    if let Some(ws) = partial_words {
+    if let Some((ws, committed_count, open_count)) = partial_data {
         let text = format_words(&ws);
-        if !text.is_empty() && text != live.last_partial_text {
-            live.last_partial_text = text.clone();
-            out.push(EmittedEvent {
-                event_type: "asr.partial",
-                payload: json!({
-                    "utterance_id": live.id,
-                    "text": text,
-                    "language": live.lang,
-                    "latency_ms": round2(live.started_at.elapsed().as_secs_f64() * 1000.0),
-                }),
-            });
+        if text.is_empty() {
+            return;
         }
+        let (stable_prefix, unstable_tail, stable_bytes, is_stable) =
+            compute_stable_prefix(&ws, committed_count, open_count, &live.prev_words);
+        let text_changed = text != live.last_partial_text;
+        let stability_improved = stable_bytes > live.last_stable_bytes;
+        if !text_changed && !stability_improved {
+            return;
+        }
+        let now = Instant::now();
+        let interval_ok = min_interval_ms == 0
+            || live.last_partial_at.is_none_or(|t| now.duration_since(t).as_millis() as u64 >= min_interval_ms);
+        if !interval_ok && !is_stable {
+            return;
+        }
+        live.prev_words = ws.iter().map(|w| w.text.clone()).collect();
+        live.last_partial_text = text.clone();
+        live.last_stable_bytes = stable_bytes;
+        live.last_partial_at = Some(now);
+        live.partial_seq += 1;
+
+        let elapsed = live.started_at.elapsed();
+        let elapsed_ms = elapsed.as_secs_f64() * 1000.0;
+        let latency_us = elapsed.as_micros().min(u32::MAX as u128) as u32;
+        let q16 = stability_q16_from_prefix(stable_bytes, text.len(), is_stable);
+        let sb_u16 = stable_bytes.min(u16::MAX as usize) as u16;
+        out.push(EmittedEvent {
+            event_type: "asr.partial",
+            payload: json!({
+                "utterance_id": live.id,
+                "text": text,
+                "stable_prefix": stable_prefix,
+                "unstable_tail": unstable_tail,
+                "stable_bytes": stable_bytes,
+                "stability_q16": q16,
+                "is_stable": is_stable,
+                "partial_seq": live.partial_seq,
+                "language": live.lang,
+                "latency_ms": round2(elapsed_ms),
+                "elapsed_ms": elapsed.as_millis() as u64,
+            }),
+            bin: Some(BinMeta {
+                bin_kind: ASR_BIN_PARTIAL,
+                urgent: is_stable,
+                utterance_id: live.id_num,
+                latency_us,
+                stability_q16: q16,
+                stable_bytes: sb_u16,
+                text,
+                words: None,
+            }),
+        });
     }
 }
 
@@ -1080,5 +1270,40 @@ mod tests {
         assert!(mon.observe(&[0.05f32; 640]).is_none()); // real speech resets
         assert!(mon.observe(&quiet).is_none()); // 1.0s after speech
         assert!(mon.observe(&quiet).is_some()); // 2.0s silent again -> triggers again
+    }
+
+    #[test]
+    fn compute_stable_prefix_uses_word_lcp_and_open_boundary() {
+        let w = |s: &str| Word { text: s.into(), start: 0.0, end: 0.1, join: false };
+        let cur = vec![w("Open"), w("my"), w("spreadsheet"), w("and"), w("bold")];
+        let prev = vec!["Open".into(), "my".into(), "spreadsheet".into(), "at".into()];
+        let (stable, tail, bytes, is_stable) = compute_stable_prefix(&cur, 0, 4, &prev);
+        assert_eq!(stable, "Open my spreadsheet");
+        assert_eq!(tail, "and bold");
+        assert_eq!(bytes, "Open my spreadsheet".len());
+        assert!(!is_stable);
+
+        let same_prev: Vec<String> = cur.iter().map(|x| x.text.clone()).collect();
+        let (s2, t2, b2, ok2) = compute_stable_prefix(&cur, 0, 5, &same_prev);
+        assert_eq!(s2, "Open my spreadsheet and bold");
+        assert_eq!(t2, "");
+        assert_eq!(b2, s2.len());
+        assert!(ok2);
+    }
+
+    #[test]
+    fn pre_roll_ring_wraps_and_preserves_order() {
+        let mut ring = PreRollRing::default();
+        let chunk_a = vec![1.0f32; PRE_ROLL_SAMPLES - 2];
+        let chunk_b = vec![2.0f32, 3.0, 4.0, 5.0];
+        ring.push_slice(&chunk_a);
+        ring.push_slice(&chunk_b);
+        let mut out = Vec::new();
+        ring.drain_into(&mut out);
+        assert_eq!(out.len(), PRE_ROLL_SAMPLES);
+        assert_eq!(out[0], 1.0);
+        assert_eq!(&out[PRE_ROLL_SAMPLES - 4..], &[2.0, 3.0, 4.0, 5.0]);
+        ring.drain_into(&mut out);
+        assert!(out.is_empty());
     }
 }

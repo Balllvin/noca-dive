@@ -18,6 +18,17 @@ There are zero mocks and zero fallbacks to Whisper or macOS Dictation. If the bi
   - `--stdin-pcm [--pcm-format f32le|s16le]`: reads raw 16 kHz mono PCM from stdin and streams NDJSON events to stdout (in `ptt` mode without `--daemon`, pipe lifetime acts as the PTT hold window).
   - `--daemon --stdin-pcm [--pcm-format f32le|s16le]`: runs full Unix-socket control protocol using stdin PCM instead of CoreAudio mic capture (for deterministic integration testing).
   - `--daemon --no-mic`: control-only daemon without opening CoreAudio capture.
+- **Zero-copy binary IPC mode (`--binary-sock <path>`)** — matches `/Users/alvin/src/noca-dive/bridge-rs/FAST_PROTOCOL.md` (**`NDB2`**, v2) byte-for-byte:
+  - Dir mode `0700`, socket mode `0600`.
+  - Every message uses the 16-byte little-endian `NdFrameHeader`: `[u32 magic=0x4E444232 ("NDB2")][u16 kind][u16 flags][u32 payload_len][u32 seq]`.
+  - Inbound kinds:
+    - `0x0020` `ASR_PCM_CHUNK`: `NdPcmHeader` (`32 B`) + raw `16 kHz` mono `s16le` (`format=1`) or `f32le` (`format=2`) PCM bytes (zero JSON/base64).
+    - `0x0030` `FAST_CMD`: `NdFastCmd` (`16 B`): `opcode` `1=quit`, `4=mute`, `5=unmute`, `11=start_ptt`, `12=stop_ptt`, `14=ping`.
+    - `0x0001` `JSON_EVENT`: UTF-8 v1 control envelope (for `set_mode`, `set_bias`, `start_ptt`, `stop_ptt`, `mute`, `unmute`, `ping`, `quit`).
+  - Outbound kinds:
+    - `0x0021` `ASR_EVENT_BIN`: `NdAsrEventBin` (`24 B`: `u64 utterance_id`, `u32 latency_us`, `u16 kind [1=partial, 2=final, 3=speech_start, 4=speech_end, 5=mic_silent]`, `u16 stability_q16`, `u16 stable_bytes`, `u16 flags [bit0=has_words_tail]`, `u32 text_len`) + `text_len` UTF-8 bytes + optional words tail (`[u16 count]{[u32 start_ms][u32 end_ms][u8 join][u16 w_len][w_utf8]}`).
+    - `0x0001` `JSON_EVENT`: cold-path control events (`asr.ready`, `asr.state`, `asr.pong`, non-`mic_silent` `asr.error`).
+- **Optional POSIX SHM SPSC audio ring (`--shm-ring <name>`)** — matches `NdShmPcmHeader` (`64 B`, magic `0x4E445043` `"NDPC"`, v2, `1 MiB` power-of-two capacity, `0600`, macOS name strictly `< 31` bytes e.g. `/nda_asr01`). Producer advances `write_pos` (Release); consumer drains zero-alloc; bumping `generation` resets/flushes queued audio in `<1 µs`.
 
 ## Envelope
 
@@ -50,6 +61,7 @@ Matches `bridge/PROTOCOL.md` v1 verbatim:
 - `--vad-threshold 0.50` (`(0.0, 1.0)`)
 - `--vad-off-threshold <threshold - 0.15>` (clamped >= `0.10`, must be `< vad_threshold`)
 - `--silence-hangover-ms 700` (`100..=10000`)
+- `--partial-min-interval-ms 40` (`0..=2000`; emits eager speculative partials every `40–80 ms` when text or prefix stability changes, immediately when `is_stable` turns `true`)
 - `--bias-terms <csv>` (optional comma-separated explicit hotword phrases for shallow-fusion context biasing; e.g. `"export,PDF,spreadsheet,header row,bold,annotations,Guide,Act,Safari,Finder"`)
 - `--bias-score 0` (per-BPE-token log-prob bonus in `0.0..=10.0`; `0` uses upstream default `1.3`)
 
@@ -109,10 +121,18 @@ Emitted immediately on daemon startup (stdout) and to each client upon socket co
 {
   "utterance_id": "utt_1",
   "text": "Show me where to export a PD.",
+  "stable_prefix": "Show me where to",
+  "unstable_tail": "export a PD.",
+  "stable_bytes": 16,
+  "stability_q16": 36157,
+  "is_stable": false,
+  "partial_seq": 5,
   "language": "en",
-  "latency_ms": 75.38
+  "latency_ms": 75.38,
+  "elapsed_ms": 75
 }
 ```
+(`stable_prefix` is the word-aligned longest common prefix confirmed across consecutive partials and committed/open full-context words; `bridge-rs` can start speculative voice-to-vision KV prefill while the user is still speaking.)
 
 ### `asr.final`
 ```json

@@ -12,7 +12,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CNocaShm",
+            path: "Sources/CNocaShm",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "NocaDiveCore",
+            dependencies: ["CNocaShm"],
             path: "Sources/NocaDiveCore",
             linkerSettings: [
                 .linkedFramework("AppKit"),

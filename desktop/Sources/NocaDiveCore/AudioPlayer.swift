@@ -11,6 +11,36 @@ public enum PCMDecoder {
         return min(maxRate, max(minRate, Float(rate)))
     }
 
+    public static func decodeS16LEBytes(
+        ptr: UnsafePointer<UInt8>,
+        byteCount: Int,
+        channels: Int = 1,
+        into output: inout [[Float]]
+    ) -> Int {
+        guard channels >= 1, byteCount > 0 else { return 0 }
+        let bytesPerFrame = channels * 2
+        guard byteCount % bytesPerFrame == 0 else { return 0 }
+        let frameCount = byteCount / bytesPerFrame
+        if output.count != channels {
+            output = Array(repeating: [Float](repeating: 0, count: frameCount), count: channels)
+        } else {
+            for ch in 0..<channels where output[ch].count != frameCount {
+                output[ch] = [Float](repeating: 0, count: frameCount)
+            }
+        }
+        var offset = 0
+        for frame in 0..<frameCount {
+            for ch in 0..<channels {
+                let lo = UInt16(ptr[offset])
+                let hi = UInt16(ptr[offset + 1])
+                let sample = Int16(bitPattern: lo | (hi << 8))
+                output[ch][frame] = Float(sample) / 32768.0
+                offset += 2
+            }
+        }
+        return frameCount
+    }
+
     /// Decodes base64-encoded little-endian signed 16-bit PCM into normalized Float32 samples (`[-1, 1]`).
     /// Returns `nil` for empty strings, invalid base64, or truncated/odd byte lengths.
     public static func decodeS16LE(base64: String, channels: Int = 1) -> [[Float]]? {
@@ -19,26 +49,12 @@ public enum PCMDecoder {
               !data.isEmpty else {
             return nil
         }
-        let bytesPerFrame = channels * 2
-        guard data.count % bytesPerFrame == 0 else {
-            return nil
+        var planar: [[Float]] = []
+        let frames = data.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            return decodeS16LEBytes(ptr: base, byteCount: raw.count, channels: channels, into: &planar)
         }
-        let frameCount = data.count / bytesPerFrame
-        var planar = Array(repeating: [Float](repeating: 0, count: frameCount), count: channels)
-        data.withUnsafeBytes { raw in
-            guard let bytes = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            var offset = 0
-            for frame in 0..<frameCount {
-                for ch in 0..<channels {
-                    let lo = UInt16(bytes[offset])
-                    let hi = UInt16(bytes[offset + 1])
-                    let sample = Int16(bitPattern: lo | (hi << 8))
-                    planar[ch][frame] = Float(sample) / 32768.0
-                    offset += 2
-                }
-            }
-        }
-        return planar
+        return frames > 0 ? planar : nil
     }
 
     public static func applyEdgeFade(_ samples: inout [Float], fadeIn: Bool, fadeOut: Bool, rampFrames: Int = 48) {
@@ -169,6 +185,120 @@ public final class AudioPlayer: @unchecked Sendable {
             return timePitch
         }
         pitchNode?.rate = clamped
+    }
+
+    /// Zero-copy raw s16le enqueue directly from SHM ring or binary socket bytes
+    /// (zero base64 decode, zero JSON allocations).
+    @discardableResult
+    public func enqueueRawS16LE(
+        utteranceId: String,
+        ptr: UnsafePointer<UInt8>,
+        byteCount: Int,
+        sampleRate: Double = PCMDecoder.defaultSampleRate,
+        channels: Int = 1
+    ) -> Bool {
+        let isMuted = lock.withLock { muted }
+        guard !isMuted else { return false }
+
+        let (needsReset, isFirstChunk, silent) = lock.withLock { () -> (Bool, Bool, Bool) in
+            let switching = activeUtteranceId != nil && activeUtteranceId != utteranceId
+            let first = switching || activeUtteranceId == nil
+            return (switching, first, noAudio)
+        }
+        if needsReset {
+            stopBargeIn()
+        }
+
+        let bytesPerFrame = max(2, channels * 2)
+        guard byteCount > 0, byteCount % bytesPerFrame == 0 else {
+            onError?("Invalid raw s16le PCM byte length: \(byteCount)")
+            return false
+        }
+        let sampleCount = byteCount / bytesPerFrame
+
+        if silent {
+            let becamePlaying = lock.withLock { () -> Bool in
+                let wasPlaying = isPlaying
+                activeUtteranceId = utteranceId
+                utteranceDone = false
+                queuedChunkCount += 1
+                lastDecodedSampleCount = sampleCount
+                isPlaying = true
+                return !wasPlaying
+            }
+            if becamePlaying { onPlaybackStateChanged?(true) }
+            return true
+        }
+
+        guard let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: AVAudioChannelCount(channels),
+            interleaved: false
+        ), let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(sampleCount)),
+              let channelData = buffer.floatChannelData else {
+            onError?("Failed to allocate AVAudioPCMBuffer")
+            return false
+        }
+        buffer.frameLength = AVAudioFrameCount(sampleCount)
+
+        // Direct Int16 -> Float32 conversion straight into AVAudioPCMBuffer (no intermediate [[Float]]).
+        var offset = 0
+        for frame in 0..<sampleCount {
+            for ch in 0..<channels {
+                let lo = UInt16(ptr[offset])
+                let hi = UInt16(ptr[offset + 1])
+                let sample = Int16(bitPattern: lo | (hi << 8))
+                channelData[ch][frame] = Float(sample) / 32768.0
+                offset += 2
+            }
+        }
+        if isFirstChunk {
+            let ramp = min(48, sampleCount / 2)
+            if ramp > 0 {
+                for ch in 0..<channels {
+                    for i in 0..<ramp {
+                        channelData[ch][i] *= Float(i) / Float(ramp)
+                    }
+                }
+            }
+        }
+
+        let (gen, becamePlaying, rate) = lock.withLock { () -> (UInt64, Bool, Float) in
+            let wasPlaying = isPlaying
+            activeUtteranceId = utteranceId
+            utteranceDone = false
+            queuedChunkCount += 1
+            lastDecodedSampleCount = sampleCount
+            isPlaying = true
+            return (generation, !wasPlaying, playbackRate)
+        }
+
+        do {
+            let player = try ensureEngineReady(sampleRate: sampleRate, channels: AVAudioChannelCount(channels), rate: rate)
+            player.scheduleBuffer(buffer) { [weak self] in
+                self?.handleChunkCompleted(generation: gen, utteranceId: utteranceId)
+            }
+            if !player.isPlaying {
+                player.play()
+            }
+            if becamePlaying {
+                onPlaybackStateChanged?(true)
+            }
+            return true
+        } catch {
+            lock.withLock {
+                if generation == gen {
+                    queuedChunkCount = max(0, queuedChunkCount - 1)
+                    if queuedChunkCount == 0 {
+                        isPlaying = false
+                        activeUtteranceId = nil
+                    }
+                }
+            }
+            onError?("AudioEngine error: \(error.localizedDescription)")
+            return false
+        }
     }
 
     /// Decodes and enqueues a `tts.chunk` frame. Starting a different `utteranceId`
