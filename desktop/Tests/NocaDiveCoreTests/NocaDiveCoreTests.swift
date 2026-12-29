@@ -677,4 +677,40 @@ struct FastIPCAndDirtyRectTests {
         #expect(seen.0 == NdMsgKind.fastCmd.rawValue && seen.1 == 16)
         #expect(box.gotUtterance == 9 && box.gotBytes == 4)
     }
+
+    @Test("Decodes Phase 4 policy.status, task.status, and task.list events verbatim")
+    func taskAndPolicyDecoding() throws {
+        let policyJSON = """
+        {"v":1,"type":"policy.status","seq":1,"session_id":"s1","ts_ms":1,"payload":{"policy":{"preset":"stay_on_site","allowed_domains":["docs.apple.com"],"allowed_apps":[],"max_steps":6}}}
+        """.data(using: .utf8)!
+        guard case .policyState(let policy) = try ProtocolParser.decodeInbound(policyJSON) else {
+            Issue.record("Expected policyState")
+            return
+        }
+        #expect(policy.preset == .stayOnSite)
+        #expect(policy.allowedDomains == ["docs.apple.com"])
+        #expect(policy.maxSteps == 6)
+
+        let taskJSON = """
+        {"v":1,"type":"task.status","seq":2,"session_id":"s1","ts_ms":2,"payload":{"task_id":"tsk_1","goal":"Export report","status":"running","policy_preset":"stay_on_site","step_count":2,"max_steps":6,"last_summary":"Clicked Export"}}
+        """.data(using: .utf8)!
+        guard case .taskStatus(let task) = try ProtocolParser.decodeInbound(taskJSON) else {
+            Issue.record("Expected taskStatus")
+            return
+        }
+        #expect(task.id == "tsk_1")
+        #expect(task.step == 2 && task.maxSteps == 6)
+        #expect(task.isActive == true)
+
+        let listJSON = """
+        {"v":1,"type":"task.list","seq":3,"session_id":"s1","ts_ms":3,"payload":{"tasks":[{"task_id":"tsk_1","goal":"Export report","status":"completed","policy_preset":"guide_only","step_count":1,"max_steps":1}]}}
+        """.data(using: .utf8)!
+        guard case .taskList(let list) = try ProtocolParser.decodeInbound(listJSON) else {
+            Issue.record("Expected taskList")
+            return
+        }
+        #expect(list.tasks.count == 1)
+        #expect(list.tasks[0].isActive == false)
+        #expect(list.tasks[0].policy.mappedDiveMode == .guide)
+    }
 }

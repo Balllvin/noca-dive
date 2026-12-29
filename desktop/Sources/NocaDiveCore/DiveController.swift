@@ -119,6 +119,7 @@ public final class DiveController: NSObject, DiveHUDDelegate {
         super.init()
 
         state.mode = options.mode
+        state.policy.preset = options.mode == .guide ? .guideOnly : .stayOnSite
         state.voiceMode = options.voiceMode
         state.actionSpeed = options.actionSpeed
         state.dryRun = options.dryRun
@@ -437,8 +438,12 @@ public final class DiveController: NSObject, DiveHUDDelegate {
                 audioPlayer.setMuted(tm)
             }
             state.ttsDegradedReason = upd.ttsDegradedReason ?? state.ttsDegradedReason
+            if let preset = upd.policyPreset {
+                state.policy.preset = preset
+                state.mode = preset.mappedDiveMode
+            }
             if let w = upd.warning { state.warning = w }
-            overlay.setState(status: state.status, mode: state.mode)
+            overlay.setState(status: state.status, mode: state.mode, taskBanner: currentOverlayBanner())
             hud.applyState(state)
 
         case .agentText(let msg):
@@ -622,13 +627,33 @@ public final class DiveController: NSObject, DiveHUDDelegate {
             clearConfirmTimer()
             state.pendingConfirm = nil
             state.status = .paused
-            overlay.setState(status: .paused, mode: state.mode)
+            overlay.setState(status: .paused, mode: state.mode, taskBanner: currentOverlayBanner())
             pushAudit(eventType: "takeover.abort", route: "bridge", summary: abort.reason, ok: false)
             hud.applyState(state)
 
-        case .auditResponse(let resp):
-            state.auditEntries = resp.entries
+        case .taskStatus(let task):
+            if let idx = state.tasks.firstIndex(where: { $0.id == task.id }) {
+                state.tasks[idx] = task
+            } else {
+                state.tasks.insert(task, at: 0)
+            }
+            if state.tasks.count > 20 { state.tasks.removeLast(state.tasks.count - 20) }
+            overlay.setState(status: state.status, mode: state.mode, taskBanner: currentOverlayBanner())
             hud.applyState(state)
+
+        case .taskList(let list):
+            state.tasks = list.tasks
+            overlay.setState(status: state.status, mode: state.mode, taskBanner: currentOverlayBanner())
+            hud.applyState(state)
+
+        case .policyState(let policy):
+            state.policy = policy
+            state.mode = policy.preset.mappedDiveMode
+            overlay.setState(status: state.status, mode: state.mode, taskBanner: currentOverlayBanner())
+            hud.applyState(state)
+
+        case .auditResponse:
+            break
 
         case .unknown:
             break
@@ -937,21 +962,23 @@ public final class DiveController: NSObject, DiveHUDDelegate {
     }
 
     private func pushAudit(eventType: String, route: String, summary: String, decision: String? = nil, latencyMs: Double? = nil, ok: Bool = true) {
+        _ = (eventType, route, summary, decision, latencyMs, ok)
         localAuditSeq &+= 1
-        let entry = AuditWireEntry(
-            id: localAuditSeq,
-            tsMs: currentTimestampMs(),
-            sessionId: bridge.currentSessionId(),
-            eventType: eventType,
-            route: route,
-            summary: summary,
-            decision: decision,
-            latencyMs: latencyMs,
-            ok: ok
-        )
-        state.auditEntries.insert(entry, at: 0)
-        if state.auditEntries.count > 80 {
-            state.auditEntries.removeLast(state.auditEntries.count - 80)
+    }
+
+    private func currentOverlayBanner() -> String? {
+        guard let active = state.tasks.first(where: { $0.isActive }) else { return nil }
+        if active.maxSteps > 1 {
+            return "Step \(max(1, active.step)) of \(active.maxSteps)  |  \(active.policy.shortLabel)  |  Esc x2 to stop"
+        }
+        return "\(active.policy.shortLabel)  |  Esc x2 to stop"
+    }
+
+    private func sendControlJSON<P: Codable & Sendable>(type: String, payload: P) {
+        if fastClient.isConnected {
+            fastClient.sendJSON(type: type, sessionId: bridge.currentSessionId(), payload: payload)
+        } else {
+            bridge.send(type: type, payload: payload)
         }
     }
 
@@ -959,65 +986,150 @@ public final class DiveController: NSObject, DiveHUDDelegate {
         let dir = URL(fileURLWithPath: dirPath)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        var sample = state
-        sample.dryRun = true
-        sample.status = .speaking
-        sample.bridgeConnected = true
-        sample.modelReady = true
-        sample.asrReady = true
-        sample.ttsReady = true
-        sample.ttsSpeaking = true
-        sample.ttsVoice = "amelia"
-        sample.ttsRate = 1.15
-        sample.micSilentWarning = "Silent mic (peak 0.000 for 2.0s). Check input or permissions."
-        sample.transcriptFinal = "Open my spreadsheet and bold the header row."
-        sample.agentText = "Ready to highlight the header row in Sheet 1."
-        sample.pendingConfirm = SafetyConfirmRequest(
+        // 1. Default collapsed floating bar
+        var collapsed = HUDViewState()
+        collapsed.status = .idle
+        collapsed.policy = PolicyConfigPayload(preset: .stayOnSite, allowedDomains: ["docs.apple.com"], maxSteps: 6)
+        hud.applyState(collapsed)
+        hud.setVoiceDrawerOpen(false)
+        hud.setPermissionsDrawerOpen(false)
+        hud.setExpanded(false)
+        try hud.renderSnapshot(to: dir.appendingPathComponent("pill_collapsed.png"))
+
+        // 2. Expanded spawner & sandbox drawer (Long running + Stay on site)
+        var spawner = collapsed
+        spawner.spawnMode = .longRunning
+        spawner.policy = PolicyConfigPayload(preset: .stayOnSite, allowedDomains: ["numbers.apple.com", "docs.apple.com"], maxSteps: 6)
+        spawner.permissions = PermissionSnapshot(screenRecording: true, accessibility: true, microphoneStatus: "authorized")
+        hud.applyState(spawner)
+        hud.setExpanded(true)
+        try hud.renderSnapshot(to: dir.appendingPathComponent("panel_spawner_sandbox.png"))
+
+        // 3. Expanded drawer with active + completed tasks
+        var running = spawner
+        running.status = .acting
+        running.tasks = [
+            TaskSummary(id: "t1", goal: "Update Q4 summary sheet and export PDF", status: "running", policy: .stayOnSite, step: 2, maxSteps: 6),
+            TaskSummary(id: "t2", goal: "Review billing settings without submitting changes", status: "paused", policy: .readOnlyBrowser, step: 1, maxSteps: 4),
+            TaskSummary(id: "t3", goal: "Highlight chart export button", status: "completed", policy: .guideOnly, step: 1, maxSteps: 1)
+        ]
+        hud.applyState(running)
+        hud.setExpanded(true)
+        try hud.renderSnapshot(to: dir.appendingPathComponent("panel_running_task.png"))
+
+        // 4. Optional Voice & audio drawer expanded
+        var voice = running
+        voice.status = .speaking
+        voice.ttsReady = true
+        voice.ttsSpeaking = true
+        voice.ttsVoice = "amelia"
+        voice.ttsRate = 1.15
+        voice.transcriptFinal = "Open my spreadsheet and bold the header row."
+        voice.micSilentWarning = "No microphone signal detected for 2.0s. Check input device."
+        hud.applyState(voice)
+        hud.setExpanded(true)
+        hud.setVoiceDrawerOpen(true)
+        hud.setPermissionsDrawerOpen(true)
+        try hud.renderSnapshot(to: dir.appendingPathComponent("panel_voice_drawer.png"))
+
+        // 5. High-stakes single approval card
+        var confirm = collapsed
+        confirm.status = .confirming
+        confirm.pendingConfirm = SafetyConfirmRequest(
             confirmId: "cfm_preview",
             riskTier: "tier2_confirm",
-            summary: "Send email draft to external recipient",
+            summary: "Navigate to external domain evil.example",
+            reason: "Needs approval: Stay on site flagged external domain. Untrusted screen text detected.",
+            untrustedScreenFlag: false,
             timeoutMs: 30_000,
             defaultDecision: "reject"
         )
-        sample.confirmRemainingSeconds = 26
-        sample.auditEntries = [
-            AuditWireEntry(id: 1, eventType: "fast_command", route: "fast", summary: "clear annotations", latencyMs: 0.4, ok: true),
-            AuditWireEntry(id: 2, eventType: "asr.final", route: "tinyasr", summary: "Open my spreadsheet", latencyMs: 142, ok: true),
-            AuditWireEntry(id: 3, eventType: "tts.done", route: "neutts", summary: "amelia 2 chunks", latencyMs: 221, ok: true)
-        ]
+        confirm.confirmRemainingSeconds = 26
+        hud.applyState(confirm)
+        hud.setVoiceDrawerOpen(false)
+        hud.setPermissionsDrawerOpen(false)
+        hud.setExpanded(false)
+        try hud.renderSnapshot(to: dir.appendingPathComponent("panel_confirm_card.png"))
 
-        hud.applyState(sample)
-        hud.setExpanded(true)
-        hud.setShowAudit(true)
-        try hud.renderSnapshot(to: dir.appendingPathComponent("hud_expanded_confirm.png"))
-
-        overlay.setState(status: .speaking, mode: .guide)
+        // 6. Clean OverlayWindow with Guide glow + honest top-center task banner
+        overlay.setState(status: .acting, mode: .guide, taskBanner: "Step 2 of 6  |  Stay on site  |  Esc x2 to stop")
         overlay.applyInk(InkPayload(replace: true, primitives: [
-            InkPrimitive(id: "e1", kind: .ellipse, x: 480, y: 260, rx: 86, ry: 32, text: "Export PDF", stroke: "#38BDF8", fill: "#38BDF822", lineWidth: 2.5),
-            InkPrimitive(id: "r1", kind: .rect, x: 760, y: 220, width: 220, height: 84, text: "Header row", stroke: "#22C55E", fill: "#22C55E1A", lineWidth: 2.0),
+            InkPrimitive(id: "e1", kind: .ellipse, x: 480, y: 260, rx: 86, ry: 32, text: "Export PDF", stroke: "#22B8CF", fill: "#22B8CF22", lineWidth: 2.5),
+            InkPrimitive(id: "r1", kind: .rect, x: 760, y: 220, width: 220, height: 84, text: "Header row", stroke: "#20C997", fill: "#20C9971A", lineWidth: 2.0),
             InkPrimitive(id: "a1", kind: .arrow, x: 320, y: 400, toX: 430, toY: 292, text: "Step 1", stroke: "#F59E0B", lineWidth: 3.0),
-            InkPrimitive(id: "p1", kind: .pulse, x: 480, y: 260, stroke: "#38BDF8", radius: 28),
-            InkPrimitive(id: "pill1", kind: .pill, x: Double(mapping.captureWidthPx) * 0.5 - 125, y: 28, text: "Guide mode: read-only coaching active", fgColor: "#FFFFFF", bgColor: "#111827E8", stroke: "#38BDF8")
+            InkPrimitive(id: "p1", kind: .pulse, x: 480, y: 260, stroke: "#22B8CF", radius: 28)
         ]))
         try overlay.renderSnapshot(to: dir.appendingPathComponent("overlay_guide_ink.png"))
 
-        hud.setShowAudit(false)
-        hud.setExpanded(false)
         hud.applyState(state)
     }
 
     // MARK: - DiveHUDDelegate
 
+    public func hudDidSubmitPrompt(_ text: String, spawnMode: TaskSpawnMode, policy: PolicyConfigPayload, steeringTaskId: String?) {
+        if let steerId = steeringTaskId {
+            state.steeringTaskId = nil
+            sendControlJSON(type: "task.steer", payload: TaskControlPayload(taskId: steerId, note: text))
+            hud.applyState(state)
+            return
+        }
+        state.policy = policy
+        state.mode = policy.preset.mappedDiveMode
+        if let fast = FastCommandRouter.route(text) {
+            executeFastCommand(fast, raw: text)
+            return
+        }
+        state.transcriptFinal = text
+        if spawnMode == .longRunning {
+            sendControlJSON(type: "task.spawn", payload: TaskSpawnPayload(goal: text, kind: .longRunning, policy: policy, maxSteps: policy.maxSteps))
+        } else {
+            sendControlJSON(type: "task.spawn", payload: TaskSpawnPayload(goal: text, kind: .oneTurn, policy: policy, maxSteps: 1))
+        }
+        state.status = .thinking
+        overlay.setState(status: .thinking, mode: state.mode, taskBanner: currentOverlayBanner())
+        hud.applyState(state)
+    }
+
+    public func hudDidUpdatePolicy(_ policy: PolicyConfigPayload) {
+        state.policy = policy
+        state.mode = policy.preset.mappedDiveMode
+        sendControlJSON(type: "policy.set", payload: policy)
+        overlay.setState(status: state.status, mode: state.mode, taskBanner: currentOverlayBanner())
+        hud.applyState(state)
+    }
+
+    public func hudDidSelectSpawnMode(_ spawnMode: TaskSpawnMode) {
+        state.spawnMode = spawnMode
+        hud.applyState(state)
+    }
+
+    public func hudDidTaskAction(taskId: String, action: String) {
+        let eventName = switch action {
+        case "pause": "task.pause"
+        case "resume": "task.resume"
+        default: "task.cancel"
+        }
+        sendControlJSON(type: eventName, payload: TaskControlPayload(taskId: taskId))
+        if action == "cancel" {
+            audioPlayer.stopBargeIn()
+            ttsShm?.bumpGenerationFlush()
+        }
+    }
+
+    public func hudDidBeginSteer(taskId: String) {
+        state.steeringTaskId = taskId
+        hud.applyState(state)
+    }
+
+    public func hudDidCancelSteer() {
+        state.steeringTaskId = nil
+        hud.applyState(state)
+    }
+
     public func hudDidSelectMode(_ mode: DiveMode) {
         state.mode = mode
-        overlay.setState(status: state.status, mode: mode)
-        if fastClient.isConnected {
-            fastClient.sendFastCmd(NdFastCmd(opcode: mode == .guide ? .guide : .act))
-        } else {
-            bridge.send(type: "session.control", payload: SessionControlPayload(action: "set_mode", value: mode.rawValue))
-        }
-        pushAudit(eventType: "mode", route: "local", summary: mode.displayName)
-        hud.applyState(state)
+        state.policy.preset = mode == .guide ? .guideOnly : state.policy.preset
+        hudDidUpdatePolicy(state.policy)
     }
 
     public func hudDidSelectVoiceMode(_ voiceMode: VoiceMode) {

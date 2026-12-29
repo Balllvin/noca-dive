@@ -27,8 +27,9 @@ use crate::protocol::{
     FLAG_URGENT, KIND_ASR_EVENT_BIN, KIND_FAST_CMD, KIND_FRAME_READY, KIND_INSPECT_READY, KIND_JSON_EVENT,
     KIND_TAKEOVER_ABORT, KIND_TTS_PCM_NOTIFY, MAX_LINE_BYTES, NDB2_MAGIC,
 };
-use crate::safety::{screen_action_batch, RiskTier};
+use crate::sandbox::{evaluate_action_batch, PolicyContext, PolicyDecision, PolicyPreset, SandboxPolicy};
 use crate::shm::{FrameShm, PcmRingShm};
+use crate::tasks::{TaskManager, TaskStatus};
 
 pub struct OrchestratorConfig {
     pub ndjson_socket: PathBuf,
@@ -43,14 +44,27 @@ pub struct OrchestratorConfig {
 }
 
 enum ClientTx {
-    Ndjson(Arc<Mutex<(UnixStream, i64)>>),
+    Ndjson(Arc<Mutex<(UnixStream, i64)>>, Arc<AtomicBool>),
     Binary(Arc<Mutex<(UnixStream, u32)>>),
 }
 
 impl ClientTx {
+    fn mark_session(&self) {
+        if let ClientTx::Ndjson(_, is_sess) = self {
+            is_sess.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_session(&self) -> bool {
+        match self {
+            ClientTx::Ndjson(_, is_sess) => is_sess.load(Ordering::Acquire),
+            ClientTx::Binary(_) => true,
+        }
+    }
+
     fn send_json(&self, event_type: &str, payload: Json, session_id: &str) -> bool {
         match self {
-            ClientTx::Ndjson(m) => {
+            ClientTx::Ndjson(m, _) => {
                 let mut g = m.lock().unwrap();
                 g.1 += 1;
                 let Ok(line) = encode_envelope(event_type, payload, g.1, session_id) else {
@@ -83,7 +97,7 @@ impl ClientTx {
 
     fn send_binary(&self, kind: u16, flags: u16, payload: &[u8]) -> bool {
         match self {
-            ClientTx::Ndjson(_) => false,
+            ClientTx::Ndjson(_, _) => false,
             ClientTx::Binary(m) => {
                 let mut g = m.lock().unwrap();
                 g.1 = g.1.wrapping_add(1);
@@ -121,7 +135,11 @@ struct SessionState {
     tts_muted: bool,
     tts_speaking: bool,
     active_task: String,
+    active_task_id: String,
     active_batch_id: String,
+    active_policy: SandboxPolicy,
+    current_url: String,
+    current_app: String,
     last_route: String,
     last_latency_us: f64,
     vlm_calls: u64,
@@ -149,9 +167,9 @@ pub struct Orchestrator {
     pub model: Arc<Gemma4Client>,
     pub asr: Option<Arc<SubprocessIpcClient>>,
     pub tts: Option<Arc<SubprocessIpcClient>>,
+    pub tasks: TaskManager,
     state: Mutex<SessionState>,
     clients: Mutex<Vec<ClientTx>>,
-    task_seq: AtomicU64,
     confirm_seq: AtomicU64,
     batch_seq: AtomicU64,
     tts_seq: AtomicU64,
@@ -187,6 +205,7 @@ impl Orchestrator {
             model,
             asr,
             tts,
+            tasks: TaskManager::new(),
             state: Mutex::new(SessionState {
                 session_id: String::new(),
                 state: "idle".into(),
@@ -206,7 +225,11 @@ impl Orchestrator {
                 tts_muted: false,
                 tts_speaking: false,
                 active_task: String::new(),
+                active_task_id: String::new(),
                 active_batch_id: String::new(),
+                active_policy: SandboxPolicy::from_preset(PolicyPreset::GuideOnly),
+                current_url: String::new(),
+                current_app: String::new(),
                 last_route: String::new(),
                 last_latency_us: 0.0,
                 vlm_calls: 0,
@@ -228,7 +251,6 @@ impl Orchestrator {
                 task_cancel: Arc::new(AtomicBool::new(false)),
             }),
             clients: Mutex::new(Vec::new()),
-            task_seq: AtomicU64::new(0),
             confirm_seq: AtomicU64::new(0),
             batch_seq: AtomicU64::new(0),
             tts_seq: AtomicU64::new(0),
@@ -285,6 +307,8 @@ impl Orchestrator {
             ("tts_muted", Json::Bool(st.tts_muted)),
             ("tts_speaking", Json::Bool(st.tts_speaking)),
             ("active_task", Json::Str(st.active_task.clone())),
+            ("active_task_id", Json::Str(st.active_task_id.clone())),
+            ("policy_preset", Json::Str(st.active_policy.preset.as_str().into())),
             ("active_batch_id", Json::Str(st.active_batch_id.clone())),
             ("queue_depth", Json::Num(if st.latest_frame.is_some() && !st.frame_consumed { 1.0 } else { 0.0 })),
             ("dropped_stale_frames", Json::Num(st.dropped_stale_frames as f64)),
@@ -567,18 +591,24 @@ impl Orchestrator {
 
     fn handle_takeover_abort(&self, reason: &str, delta_px: f32) {
         self.barge_in_tts(&format!("takeover:{reason}"));
-        let (sid, discarded, confirms, results, inspects) = {
+        let (sid, active_tid, discarded, confirms, results, inspects) = {
             let mut st = self.state.lock().unwrap();
             st.task_cancel.store(true, Ordering::Release);
             st.paused = true;
             st.state = "paused".into();
             st.warning = format!("Paused after human takeover ({reason}).");
+            let tid = st.active_task_id.clone();
             let disc = std::mem::take(&mut st.active_batch_id);
             let c: Vec<_> = st.pending_confirms.drain().map(|(_, tx)| tx).collect();
             let r: Vec<_> = st.pending_results.drain().map(|(_, tx)| tx).collect();
             let i: Vec<_> = st.pending_inspects.drain().map(|(_, tx)| tx).collect();
-            (st.session_id.clone(), disc, c, r, i)
+            (st.session_id.clone(), tid, disc, c, r, i)
         };
+        if !active_tid.is_empty() {
+            if let Some(rec) = self.tasks.cancel(&active_tid, &format!("Takeover abort ({reason}).")) {
+                self.broadcast_json("task.status", rec.to_json(false));
+            }
+        }
         for tx in confirms {
             let _ = tx.send(("reject".into(), "takeover".into()));
         }
@@ -607,14 +637,19 @@ impl Orchestrator {
     }
 
     fn execute_fast_action(&self, act: FastAction, raw_text: &str, source: &str, t0: Instant) {
-        let mut st = self.state.lock().unwrap();
-        st.fast_commands += 1;
-        st.last_route = "fast".into();
-        let sid = st.session_id.clone();
-        let mode = st.mode.clone();
-        let speed = st.action_speed.clone();
-        let frame_opt = st.latest_frame;
-        drop(st);
+        let (sid, mode, speed, frame_opt, allow_scroll, preset) = {
+            let mut st = self.state.lock().unwrap();
+            st.fast_commands += 1;
+            st.last_route = "fast".into();
+            (
+                st.session_id.clone(),
+                st.mode.clone(),
+                st.action_speed.clone(),
+                st.latest_frame,
+                st.active_policy.allow_scroll,
+                st.active_policy.preset,
+            )
+        };
 
         let mut clear_ann = false;
         let mut cmd_to_emit: Option<Json> = None;
@@ -622,18 +657,25 @@ impl Orchestrator {
         match act {
             FastAction::Stop => {
                 self.barge_in_tts("stop");
-                let (confirms, results) = {
+                let (tid, confirms, results) = {
                     let mut st = self.state.lock().unwrap();
                     st.task_cancel.store(true, Ordering::Release);
                     st.paused = false;
                     st.state = "idle".into();
+                    let tid = std::mem::take(&mut st.active_task_id);
                     st.active_task.clear();
                     st.active_batch_id.clear();
                     (
+                        tid,
                         st.pending_confirms.drain().map(|(_, tx)| tx).collect::<Vec<_>>(),
                         st.pending_results.drain().map(|(_, tx)| tx).collect::<Vec<_>>(),
                     )
                 };
+                if !tid.is_empty() {
+                    if let Some(rec) = self.tasks.cancel(&tid, "Stopped by user.") {
+                        self.broadcast_json("task.status", rec.to_json(false));
+                    }
+                }
                 for tx in confirms {
                     let _ = tx.send(("reject".into(), "takeover".into()));
                 }
@@ -644,15 +686,30 @@ impl Orchestrator {
             }
             FastAction::Pause => {
                 self.barge_in_tts("pause");
-                let mut st = self.state.lock().unwrap();
-                st.task_cancel.store(true, Ordering::Release);
-                st.paused = true;
-                st.state = "paused".into();
+                let tid = {
+                    let mut st = self.state.lock().unwrap();
+                    st.paused = true;
+                    st.state = "paused".into();
+                    st.active_task_id.clone()
+                };
+                if !tid.is_empty() {
+                    if let Some(rec) = self.tasks.pause(&tid) {
+                        self.broadcast_json("task.status", rec.to_json(false));
+                    }
+                }
             }
             FastAction::Resume => {
-                let mut st = self.state.lock().unwrap();
-                st.paused = false;
-                st.state = "idle".into();
+                let tid = {
+                    let mut st = self.state.lock().unwrap();
+                    st.paused = false;
+                    st.state = "idle".into();
+                    st.active_task_id.clone()
+                };
+                if !tid.is_empty() {
+                    if let Some(rec) = self.tasks.resume(&tid) {
+                        self.broadcast_json("task.status", rec.to_json(false));
+                    }
+                }
             }
             FastAction::Mute => {
                 self.state.lock().unwrap().muted = true;
@@ -671,7 +728,10 @@ impl Orchestrator {
                 let mut st = self.state.lock().unwrap();
                 st.mode = m.into();
                 if m == "guide" {
+                    st.active_policy = SandboxPolicy::from_preset(PolicyPreset::GuideOnly);
                     st.task_cancel.store(true, Ordering::Release);
+                } else if st.active_policy.preset == PolicyPreset::GuideOnly {
+                    st.active_policy = SandboxPolicy::from_preset(PolicyPreset::AllowAll);
                 }
             }
             FastAction::SetSpeed(sp) => {
@@ -693,12 +753,12 @@ impl Orchestrator {
             }
             FastAction::TtsStop => self.barge_in_tts("user_stop"),
             FastAction::Scroll { direction, dx, dy, amount } => {
-                if mode == "guide" {
+                if mode == "guide" || preset == PolicyPreset::GuideOnly || !allow_scroll {
                     self.broadcast_json(
                         "agent.text",
                         json::obj(vec![
                             ("role", Json::Str("warning".into())),
-                            ("text", Json::Str("Guide mode is read-only; switch to Act mode to scroll.".into())),
+                            ("text", Json::Str("Scrolling is disabled by the active policy.".into())),
                         ]),
                     );
                 } else {
@@ -814,38 +874,91 @@ impl Orchestrator {
             );
             return;
         }
+        let policy = self.state.lock().unwrap().active_policy.clone();
+        self.spawn_task_internal(text, "turn", policy, source);
+    }
 
+    fn spawn_task_internal(self: &Arc<Self>, goal: &str, kind: &str, policy: SandboxPolicy, source: &str) -> crate::tasks::TaskRecord {
+        let rec = if kind == "task" {
+            self.tasks.spawn_task(goal, policy.clone())
+        } else {
+            self.tasks.spawn_turn(goal, policy.clone())
+        };
         let cancel = Arc::new(AtomicBool::new(false));
-        let (sid, goal) = {
+        let sid = {
             let mut st = self.state.lock().unwrap();
+            if st.session_id.is_empty() {
+                st.session_id = make_session_id();
+                self.ledger.start_session(&st.session_id, &st.mode, &st.voice_mode, &st.action_speed, st.dry_run, &self.model.cfg.model_name);
+            }
             st.task_cancel.store(true, Ordering::Release);
             st.task_cancel = Arc::clone(&cancel);
             st.paused = false;
-            st.active_task = text.to_string();
+            st.active_task = goal.to_string();
+            st.active_task_id = rec.task_id.clone();
+            st.active_policy = policy.clone();
+            st.mode = if policy.preset == PolicyPreset::GuideOnly { "guide".into() } else { "act".into() };
             st.last_route = "model".into();
             st.last_partial_spec.clear();
-            (st.session_id.clone(), text.to_string())
+            st.session_id.clone()
         };
-        let _ = self.ledger.log_event(&sid, "task.start", "model", &format!("[{source}] {goal}"), "", "", 0.0, true, json::obj(vec![]));
+        let _ = self.ledger.log_event(
+            &sid,
+            "task.start",
+            "model",
+            &format!("[{source}:{}:{}:{}] {goal}", rec.task_id, rec.kind, rec.policy.preset.as_str()),
+            "",
+            "",
+            0.0,
+            true,
+            json::obj(vec![
+                ("task_id", Json::Str(rec.task_id.clone())),
+                ("policy_preset", Json::Str(rec.policy.preset.as_str().into())),
+            ]),
+        );
+        self.broadcast_json("task.status", rec.to_json(true));
+        self.emit_status();
         let me = Arc::clone(self);
-        let tid = self.task_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let goal_s = goal.to_string();
+        let tid = rec.task_id.clone();
         let _ = thread::Builder::new()
-            .name(format!("noca-task-{tid}"))
-            .spawn(move || me.run_task_loop(goal, cancel));
+            .name(format!("noca-{tid}"))
+            .spawn(move || me.run_task_loop(tid, goal_s, policy, cancel));
+        rec
     }
 
-    fn run_task_loop(&self, goal: String, cancel: Arc<AtomicBool>) {
-        let mode = self.state.lock().unwrap().mode.clone();
+    fn run_task_loop(&self, task_id: String, goal: String, policy: SandboxPolicy, cancel: Arc<AtomicBool>) {
+        let mode = if policy.preset == PolicyPreset::GuideOnly { "guide".to_string() } else { "act".to_string() };
         let mut messages = vec![json::obj(vec![
             ("role", Json::Str("system".into())),
             ("content", Json::Str(computer_use_system_prompt(&mode))),
         ])];
         let mut prev_ops: Vec<String> = Vec::new();
         let mut recent_sigs: Vec<String> = Vec::new();
+        let max_steps = policy.max_steps as usize;
 
-        for step in 0..24 {
-            if cancel.load(Ordering::Acquire) {
-                return;
+        let mut aborted_any = false;
+        for step in 0..max_steps {
+            loop {
+                if cancel.load(Ordering::Acquire) {
+                    self.tasks.finish(&task_id, TaskStatus::Cancelled, "Cancelled.");
+                    if let Some(r) = self.tasks.get(&task_id) {
+                        self.broadcast_json("task.status", r.to_json(false));
+                    }
+                    return;
+                }
+                let paused_task = self.tasks.get(&task_id).map(|r| r.status == TaskStatus::Paused).unwrap_or(false);
+                if !paused_task {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if let Some(note) = self.tasks.take_steer(&task_id) {
+                prev_ops.push(format!("User steer: {note}"));
+                messages.push(json::obj(vec![
+                    ("role", Json::Str("user".into())),
+                    ("content", Json::Str(format!("Additional user guidance: {note}"))),
+                ]));
             }
             let (frame_opt, b64, mime, sid) = {
                 let mut st = self.state.lock().unwrap();
@@ -855,6 +968,10 @@ impl Orchestrator {
             let Some(frame) = frame_opt else {
                 let msg = "Waiting for screen frame from desktop client.";
                 self.state.lock().unwrap().warning = msg.into();
+                self.tasks.finish(&task_id, TaskStatus::Failed, msg);
+                if let Some(r) = self.tasks.get(&task_id) {
+                    self.broadcast_json("task.status", r.to_json(false));
+                }
                 self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("warning".into())), ("text", Json::Str(msg.into()))]));
                 self.state.lock().unwrap().state = "idle".into();
                 self.emit_status();
@@ -913,6 +1030,10 @@ impl Orchestrator {
                     st.state = "error".into();
                     st.warning = err.clone();
                     drop(st);
+                    self.tasks.finish(&task_id, TaskStatus::Failed, &err);
+                    if let Some(r) = self.tasks.get(&task_id) {
+                        self.broadcast_json("task.status", r.to_json(false));
+                    }
                     self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Model error: {err}")))]));
                     let _ = self.ledger.log_event(&sid, "model.error", "model", &err, "", "", 0.0, false, json::obj(vec![]));
                     self.emit_status();
@@ -920,6 +1041,10 @@ impl Orchestrator {
                 }
             };
             if cancel.load(Ordering::Acquire) {
+                self.tasks.finish(&task_id, TaskStatus::Cancelled, "Cancelled.");
+                if let Some(r) = self.tasks.get(&task_id) {
+                    self.broadcast_json("task.status", r.to_json(false));
+                }
                 return;
             }
             {
@@ -936,6 +1061,10 @@ impl Orchestrator {
                 st.warning = msg.clone();
                 st.state = "idle".into();
                 drop(st);
+                self.tasks.finish(&task_id, TaskStatus::Failed, &msg);
+                if let Some(r) = self.tasks.get(&task_id) {
+                    self.broadcast_json("task.status", r.to_json(false));
+                }
                 self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("warning".into())), ("text", Json::Str(msg.clone()))]));
                 let _ = self.ledger.log_event(&sid, "loop_detected", "model", &msg, "", "", res.latency_ms, false, json::obj(vec![]));
                 self.emit_status();
@@ -950,6 +1079,10 @@ impl Orchestrator {
                     st.warning = msg.clone();
                     st.state = "idle".into();
                     drop(st);
+                    self.tasks.finish(&task_id, TaskStatus::Failed, &msg);
+                    if let Some(r) = self.tasks.get(&task_id) {
+                        self.broadcast_json("task.status", r.to_json(false));
+                    }
                     self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("warning".into())), ("text", Json::Str(msg))]));
                     let _ = self.ledger.log_event(&sid, "contract_rejected", "model", &err, "", "", res.latency_ms, false, json::obj(vec![]));
                     self.emit_status();
@@ -961,8 +1094,13 @@ impl Orchestrator {
             if recent_sigs.len() >= 3 {
                 let n = recent_sigs.len();
                 if recent_sigs[n - 1] == recent_sigs[n - 2] && recent_sigs[n - 2] == recent_sigs[n - 3] {
-                    self.state.lock().unwrap().warning = "Stopped repeated identical tool calls.".into();
+                    let msg = "Stopped repeated identical tool calls.";
+                    self.state.lock().unwrap().warning = msg.into();
                     self.state.lock().unwrap().state = "idle".into();
+                    self.tasks.finish(&task_id, TaskStatus::Failed, msg);
+                    if let Some(r) = self.tasks.get(&task_id) {
+                        self.broadcast_json("task.status", r.to_json(false));
+                    }
                     self.emit_status();
                     return;
                 }
@@ -1002,34 +1140,51 @@ impl Orchestrator {
             }
 
             if !turn.computer_commands.is_empty() {
-                if mode == "guide" {
-                    let msg = "Guide mode blocked actuating command(s).";
-                    self.state.lock().unwrap().warning = msg.into();
-                    self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("warning".into())), ("text", Json::Str(msg.into()))]));
-                    let _ = self.ledger.log_event(&sid, "guide_mode_rejected", "model", msg, "", "rejected", 0.0, true, json::obj(vec![]));
-                    break;
-                }
                 let batch_id = format!("bat_{}", self.batch_seq.fetch_add(1, Ordering::Relaxed) + 1);
-                let screen_hint = self.state.lock().unwrap().screen_text_hints.join("\n");
-                let verdict = screen_action_batch(
-                    &turn.computer_commands,
-                    &format!("{}\n{}", res.output.reasoning, turn.agent_text),
-                    &screen_hint,
-                    &goal,
-                    &mode,
-                );
-                if verdict.tier == RiskTier::Tier2Block {
+                let (screen_hint, cur_url, cur_app) = {
+                    let st = self.state.lock().unwrap();
+                    (st.screen_text_hints.join("\n"), st.current_url.clone(), st.current_app.clone())
+                };
+                let pctx = PolicyContext {
+                    current_url: cur_url,
+                    current_app: cur_app,
+                    on_screen_text: screen_hint,
+                    user_utterance: goal.clone(),
+                    model_reason: format!("{}\n{}", res.output.reasoning, turn.agent_text),
+                    step_index: step as u32,
+                    ..Default::default()
+                };
+                let decision = evaluate_action_batch(&policy, &turn.computer_commands, &pctx);
+                if decision.decision == PolicyDecision::Block {
                     let mut st = self.state.lock().unwrap();
                     st.state = "blocked".into();
-                    st.warning = verdict.summary.clone();
+                    st.warning = decision.reason.clone();
                     drop(st);
-                    self.ledger.log_confirmation(&format!("blk_{}", now_ms()), &sid, &batch_id, verdict.tier.as_str(), &verdict.categories, &verdict.summary, verdict.untrusted_screen_flag, "reject", "safety_gate");
-                    let _ = self.ledger.log_event(&sid, "safety.blocked", "model", &verdict.summary, verdict.tier.as_str(), "blocked", 0.0, false, json::obj(vec![]));
-                    self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("warning".into())), ("text", Json::Str(verdict.summary))]));
+                    self.tasks.record_step(&task_id, "blocked", &decision.reason, decision.policy_rule, false);
+                    self.tasks.finish(&task_id, TaskStatus::Blocked, &decision.reason);
+                    if let Some(r) = self.tasks.get(&task_id) {
+                        self.broadcast_json("task.status", r.to_json(false));
+                    }
+                    self.ledger.log_confirmation(
+                        &format!("blk_{}", now_ms()),
+                        &sid,
+                        &batch_id,
+                        decision.risk_tier.as_str(),
+                        &[decision.policy_rule],
+                        &decision.reason,
+                        decision.untrusted_screen_flag,
+                        "reject",
+                        "sandbox_policy",
+                    );
+                    let _ = self.ledger.log_event(&sid, "sandbox.blocked", "model", &decision.reason, decision.risk_tier.as_str(), "blocked", 0.0, false, json::obj(vec![
+                        ("policy_rule", Json::Str(decision.policy_rule.into())),
+                        ("policy_preset", Json::Str(policy.preset.as_str().into())),
+                    ]));
+                    self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("warning".into())), ("text", Json::Str(decision.reason))]));
                     self.emit_status();
                     return;
                 }
-                if verdict.tier == RiskTier::Tier2Confirm {
+                if decision.decision == PolicyDecision::Confirm {
                     let confirm_id = format!("cfm_{}", self.confirm_seq.fetch_add(1, Ordering::Relaxed) + 1);
                     let (ctx, crx) = mpsc::channel();
                     {
@@ -1037,45 +1192,58 @@ impl Orchestrator {
                         st.pending_confirms.insert(confirm_id.clone(), ctx);
                         st.state = "confirming".into();
                     }
+                    self.tasks.set_status(&task_id, TaskStatus::Confirming);
+                    if let Some(r) = self.tasks.get(&task_id) {
+                        self.broadcast_json("task.status", r.to_json(false));
+                    }
                     self.emit_status();
                     self.broadcast_json(
                         "safety.confirm_request",
                         json::obj(vec![
                             ("confirm_id", Json::Str(confirm_id.clone())),
                             ("batch_id", Json::Str(batch_id.clone())),
-                            ("risk_tier", Json::Str(verdict.tier.as_str().into())),
-                            ("categories", Json::Arr(verdict.categories.iter().map(|c| Json::Str((*c).into())).collect())),
-                            ("summary", Json::Str(verdict.summary.clone())),
-                            ("reason", Json::Str(verdict.reasons.join(" "))),
-                            ("untrusted_screen_flag", Json::Bool(verdict.untrusted_screen_flag)),
+                            ("risk_tier", Json::Str(decision.risk_tier.as_str().into())),
+                            ("policy_rule", Json::Str(decision.policy_rule.into())),
+                            ("policy_preset", Json::Str(policy.preset.as_str().into())),
+                            ("categories", Json::Arr(vec![Json::Str(decision.policy_rule.into())])),
+                            ("summary", Json::Str(decision.reason.clone())),
+                            ("reason", Json::Str(decision.reason.clone())),
+                            ("untrusted_screen_flag", Json::Bool(decision.untrusted_screen_flag)),
                             ("proposed_commands", Json::Arr(turn.computer_commands.clone())),
                             ("timeout_ms", Json::Num(self.cfg.confirm_timeout_ms as f64)),
                             ("default_decision", Json::Str("reject".into())),
                             ("expires_at_ms", Json::Num((now_ms() + self.cfg.confirm_timeout_ms as i64) as f64)),
                         ]),
                     );
-                    self.speak_if_enabled(&format!("Approval needed. {}", verdict.summary), "safety_confirm");
+                    self.speak_if_enabled(&format!("Approval needed. {}", decision.reason), "safety_confirm");
 
-                    let (decision, decided_by) = crx
+                    let (cdec, decided_by) = crx
                         .recv_timeout(Duration::from_millis(self.cfg.confirm_timeout_ms))
                         .unwrap_or_else(|_| {
                             self.state.lock().unwrap().pending_confirms.remove(&confirm_id);
                             ("reject".into(), "timeout".into())
                         });
-                    self.ledger.log_confirmation(&confirm_id, &sid, &batch_id, verdict.tier.as_str(), &verdict.categories, &verdict.summary, verdict.untrusted_screen_flag, &decision, &decided_by);
-                    if decision != "approve" || decided_by != "user" {
+                    self.ledger.log_confirmation(&confirm_id, &sid, &batch_id, decision.risk_tier.as_str(), &[decision.policy_rule], &decision.reason, decision.untrusted_screen_flag, &cdec, &decided_by);
+                    if cdec != "approve" || decided_by != "user" {
                         let msg = format!("Action rejected ({decided_by}).");
                         let mut st = self.state.lock().unwrap();
                         st.warning = msg.clone();
-                        st.state = if decision == "reject_and_stop" { st.paused = true; "paused".into() } else { "idle".into() };
+                        st.state = if cdec == "reject_and_stop" { st.paused = true; "paused".into() } else { "idle".into() };
                         drop(st);
-                        let _ = self.ledger.log_event(&sid, "safety.rejected", "model", &msg, verdict.tier.as_str(), &decision, 0.0, false, json::obj(vec![]));
+                        self.tasks.finish(&task_id, if cdec == "reject_and_stop" { TaskStatus::Cancelled } else { TaskStatus::Blocked }, &msg);
+                        if let Some(r) = self.tasks.get(&task_id) {
+                            self.broadcast_json("task.status", r.to_json(false));
+                        }
+                        let _ = self.ledger.log_event(&sid, "safety.rejected", "model", &msg, decision.risk_tier.as_str(), &cdec, 0.0, false, json::obj(vec![]));
                         self.broadcast_json("agent.text", json::obj(vec![("role", Json::Str("warning".into())), ("text", Json::Str(msg))]));
                         self.emit_status();
                         return;
                     }
-                    let _ = self.ledger.log_event(&sid, "safety.approved", "model", &verdict.summary, verdict.tier.as_str(), "approve", 0.0, true, json::obj(vec![]));
+                    self.tasks.set_status(&task_id, TaskStatus::Running);
+                    let _ = self.ledger.log_event(&sid, "safety.approved", "model", &decision.reason, decision.risk_tier.as_str(), "approve", 0.0, true, json::obj(vec![]));
                 }
+                let verdict_tier = decision.risk_tier;
+                let verdict_confirm = decision.decision == PolicyDecision::Confirm;
 
                 let (rtx, rrx) = mpsc::channel();
                 let speed = {
@@ -1117,8 +1285,8 @@ impl Orchestrator {
                     "computer.commands",
                     "model",
                     &format!("Executed {} cmd(s) aborted={aborted}", turn.computer_commands.len()),
-                    verdict.tier.as_str(),
-                    if verdict.tier == RiskTier::Tier2Confirm { "approved" } else { "allowed" },
+                    verdict_tier.as_str(),
+                    if verdict_confirm { "approved" } else { "allowed" },
                     res.latency_ms,
                     !aborted,
                     json::obj(vec![
@@ -1126,7 +1294,12 @@ impl Orchestrator {
                         ("coordinate_scale", Json::Str("pixels".into())),
                     ]),
                 );
+                self.tasks.record_step(&task_id, "action", &format!("Ran {} cmd(s) aborted={aborted}", turn.computer_commands.len()), "policy_allow", !aborted);
+                if let Some(r) = self.tasks.get(&task_id) {
+                    self.broadcast_json("task.status", r.to_json(false));
+                }
                 if aborted || turn.terminated {
+                    aborted_any = aborted;
                     break;
                 }
                 prev_ops.push(format!("ran {} action(s)", turn.computer_commands.len()));
@@ -1137,6 +1310,16 @@ impl Orchestrator {
                 continue;
             }
             break;
+        }
+        let final_status = if cancel.load(Ordering::Acquire) || aborted_any {
+            TaskStatus::Cancelled
+        } else {
+            TaskStatus::Completed
+        };
+        let final_msg = if aborted_any { "Aborted." } else { "Finished." };
+        self.tasks.finish(&task_id, final_status, final_msg);
+        if let Some(r) = self.tasks.get(&task_id) {
+            self.broadcast_json("task.status", r.to_json(false));
         }
         {
             let mut st = self.state.lock().unwrap();
@@ -1149,6 +1332,7 @@ impl Orchestrator {
     fn handle_json_event(self: &Arc<Self>, tx: &ClientTx, ev_type: &str, payload: Json) {
         match ev_type {
             "session.hello" => {
+                tx.mark_session();
                 let model_ready = self.model.is_ready();
                 let created = {
                     let mut st = self.state.lock().unwrap();
@@ -1185,6 +1369,8 @@ impl Orchestrator {
                     json::obj(vec![
                         ("session_id", Json::Str(st.session_id.clone())),
                         ("mode", Json::Str(st.mode.clone())),
+                        ("policy_preset", Json::Str(st.active_policy.preset.as_str().into())),
+                        ("active_task_id", Json::Str(st.active_task_id.clone())),
                         ("action_speed", Json::Str(st.action_speed.clone())),
                         ("voice_mode", Json::Str(st.voice_mode.clone())),
                         ("muted", Json::Bool(st.muted)),
@@ -1232,6 +1418,112 @@ impl Orchestrator {
                 self.emit_status();
             }
             "session.control" => self.handle_control(&payload),
+            "policy.set" => {
+                match SandboxPolicy::from_json(&payload) {
+                    Ok(policy) => {
+                        let sid = {
+                            let mut st = self.state.lock().unwrap();
+                            st.mode = if policy.preset == PolicyPreset::GuideOnly { "guide".into() } else { "act".into() };
+                            st.active_policy = policy.clone();
+                            st.session_id.clone()
+                        };
+                        let _ = tx.send_json("policy.status", json::obj(vec![("policy", policy.to_json())]), &sid);
+                        self.emit_status();
+                    }
+                    Err(err) => {
+                        let sid = self.state.lock().unwrap().session_id.clone();
+                        let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Invalid policy: {err}")))]), &sid);
+                    }
+                }
+            }
+            "policy.get" => {
+                let (sid, p) = {
+                    let st = self.state.lock().unwrap();
+                    (st.session_id.clone(), st.active_policy.to_json())
+                };
+                let _ = tx.send_json("policy.status", json::obj(vec![("policy", p)]), &sid);
+            }
+            "task.spawn" => {
+                let goal = payload.get_str("goal").unwrap_or("").trim().to_string();
+                if goal.is_empty() {
+                    let sid = self.state.lock().unwrap().session_id.clone();
+                    let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str("Task goal cannot be empty.".into()))]), &sid);
+                    return;
+                }
+                let kind = if payload.get_str("kind") == Some("task") { "task" } else { "turn" };
+                let mut policy = if let Some(pjson) = payload.get("policy") {
+                    match SandboxPolicy::from_json(pjson) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let sid = self.state.lock().unwrap().session_id.clone();
+                            let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Invalid task policy: {err}")))]), &sid);
+                            return;
+                        }
+                    }
+                } else {
+                    self.state.lock().unwrap().active_policy.clone()
+                };
+                if let Some(ms) = payload.get_i64("max_steps") {
+                    policy.max_steps = ms.clamp(1, 200) as u32;
+                }
+                let _rec = self.spawn_task_internal(&goal, kind, policy, "task_api");
+            }
+            "task.pause" => {
+                let tid = payload.get_str("task_id").unwrap_or("");
+                if let Some(rec) = self.tasks.pause(tid) {
+                    self.broadcast_json("task.status", rec.to_json(false));
+                } else {
+                    let sid = self.state.lock().unwrap().session_id.clone();
+                    let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Unknown task_id: {tid}")))]), &sid);
+                }
+            }
+            "task.resume" => {
+                let tid = payload.get_str("task_id").unwrap_or("");
+                if let Some(rec) = self.tasks.resume(tid) {
+                    self.broadcast_json("task.status", rec.to_json(false));
+                } else {
+                    let sid = self.state.lock().unwrap().session_id.clone();
+                    let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Unknown task_id: {tid}")))]), &sid);
+                }
+            }
+            "task.steer" => {
+                let tid = payload.get_str("task_id").unwrap_or("");
+                let note = payload.get_str("note").unwrap_or("");
+                if let Some(rec) = self.tasks.steer(tid, note) {
+                    self.broadcast_json("task.status", rec.to_json(true));
+                } else {
+                    let sid = self.state.lock().unwrap().session_id.clone();
+                    let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Unknown task_id: {tid}")))]), &sid);
+                }
+            }
+            "task.cancel" => {
+                let tid = payload.get_str("task_id").unwrap_or("");
+                let cancel_active = self.state.lock().unwrap().active_task_id == tid;
+                if cancel_active {
+                    self.state.lock().unwrap().task_cancel.store(true, Ordering::Release);
+                    self.barge_in_tts("task_cancel");
+                }
+                if let Some(rec) = self.tasks.cancel(tid, "Cancelled by user.") {
+                    self.broadcast_json("task.status", rec.to_json(false));
+                } else {
+                    let sid = self.state.lock().unwrap().session_id.clone();
+                    let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Unknown task_id: {tid}")))]), &sid);
+                }
+            }
+            "task.status" => {
+                let tid = payload.get_str("task_id").unwrap_or("");
+                let sid = self.state.lock().unwrap().session_id.clone();
+                if let Some(rec) = self.tasks.get(tid) {
+                    let _ = tx.send_json("task.status", rec.to_json(true), &sid);
+                } else {
+                    let _ = tx.send_json("agent.text", json::obj(vec![("role", Json::Str("error".into())), ("text", Json::Str(format!("Unknown task_id: {tid}")))]), &sid);
+                }
+            }
+            "task.list" => {
+                let list = Json::Arr(self.tasks.list().into_iter().map(|r| r.to_json(false)).collect());
+                let sid = self.state.lock().unwrap().session_id.clone();
+                let _ = tx.send_json("task.list", json::obj(vec![("tasks", list)]), &sid);
+            }
             "frame.capture" => {
                 if payload.get_str("coordinate_scale") != Some("pixels") {
                     self.state.lock().unwrap().warning = "Rejected frame.capture without coordinate_scale='pixels'".into();
@@ -1277,6 +1569,12 @@ impl Orchestrator {
                         st.screen_text_hints.remove(0);
                     }
                     st.screen_text_hints.push(hint.chars().take(1000).collect());
+                }
+                if let Some(url) = payload.get_str("current_url") {
+                    st.current_url = url.to_string();
+                }
+                if let Some(app) = payload.get_str("current_app") {
+                    st.current_app = app.to_string();
                 }
             }
             "input.text.append" => {
@@ -1553,11 +1851,10 @@ impl Orchestrator {
 
     fn handle_ndjson_conn(self: &Arc<Self>, stream: UnixStream) {
         let Ok(wclone) = stream.try_clone() else { return };
-        let tx = ClientTx::Ndjson(Arc::new(Mutex::new((wclone, 0))));
-        self.clients.lock().unwrap().push(ClientTx::Ndjson(match &tx {
-            ClientTx::Ndjson(m) => Arc::clone(m),
-            _ => unreachable!(),
-        }));
+        let m = Arc::new(Mutex::new((wclone, 0i64)));
+        let is_sess = Arc::new(AtomicBool::new(false));
+        let tx = ClientTx::Ndjson(Arc::clone(&m), Arc::clone(&is_sess));
+        self.clients.lock().unwrap().push(ClientTx::Ndjson(m, Arc::clone(&is_sess)));
         let mut reader = BufReader::with_capacity(64 * 1024, stream);
         let mut line = String::new();
         loop {
@@ -1578,7 +1875,7 @@ impl Orchestrator {
                 }
             }
         }
-        self.on_possible_last_disconnect();
+        self.on_possible_last_disconnect(tx.is_session());
     }
 
     fn handle_binary_conn(self: &Arc<Self>, mut stream: UnixStream) {
@@ -1676,19 +1973,19 @@ impl Orchestrator {
                 _ => {}
             }
         }
-        self.on_possible_last_disconnect();
+        self.on_possible_last_disconnect(true);
     }
 
-    fn on_possible_last_disconnect(&self) {
-        let remaining = {
+    fn on_possible_last_disconnect(&self, was_session_client: bool) {
+        let remaining_sessions = {
             let mut clients = self.clients.lock().unwrap();
             clients.retain(|c| match c {
-                ClientTx::Ndjson(m) => m.lock().unwrap().0.peer_addr().is_ok(),
+                ClientTx::Ndjson(m, _) => m.lock().unwrap().0.peer_addr().is_ok(),
                 ClientTx::Binary(m) => m.lock().unwrap().0.peer_addr().is_ok(),
             });
-            clients.len()
+            clients.iter().filter(|c| c.is_session()).count()
         };
-        if remaining == 0 {
+        if was_session_client && remaining_sessions == 0 {
             let (confirms, sid) = {
                 let mut st = self.state.lock().unwrap();
                 st.task_cancel.store(true, Ordering::Release);

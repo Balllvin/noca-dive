@@ -60,9 +60,10 @@ public final class OverlayWindow {
         canvas.needsDisplay = true
     }
 
-    public func setState(status: DiveStatus, mode: DiveMode) {
+    public func setState(status: DiveStatus, mode: DiveMode, taskBanner: String? = nil) {
         canvas.status = status
         canvas.mode = mode
+        canvas.taskBanner = taskBanner
         canvas.needsDisplay = true
     }
 
@@ -223,6 +224,7 @@ private final class OverlayCanvasView: NSView {
     var mapping: CaptureMapping
     var status: DiveStatus = .idle
     var mode: DiveMode = .guide
+    var taskBanner: String?
     fileprivate var items: [TimedInkItem] = []
 
     override var isFlipped: Bool { true }
@@ -248,6 +250,7 @@ private final class OverlayCanvasView: NSView {
             ctx.clear(bounds)
         }
         drawBorderGlow(in: ctx)
+        drawTaskBannerIfNeeded()
         let now = ProcessInfo.processInfo.systemUptime
         for item in items {
             draw(item: item, now: now, in: ctx)
@@ -272,14 +275,38 @@ private final class OverlayCanvasView: NSView {
     private func borderColor(for status: DiveStatus, mode: DiveMode) -> NSColor {
         switch status {
         case .idle: .clear
-        case .listening: NSColor.systemBlue
-        case .thinking: NSColor.systemIndigo
-        case .acting: mode == .act ? NSColor.systemGreen : NSColor.systemTeal
-        case .speaking: NSColor(calibratedRed: 0.16, green: 0.80, blue: 0.68, alpha: 1.0)
+        case .listening: NSColor(calibratedRed: 0.38, green: 0.65, blue: 0.98, alpha: 1.0)
+        case .thinking: NSColor(calibratedRed: 0.48, green: 0.54, blue: 0.96, alpha: 1.0)
+        case .acting: mode == .guide ? NSColor(calibratedRed: 0.13, green: 0.72, blue: 0.81, alpha: 1.0) : NSColor(calibratedRed: 0.23, green: 0.51, blue: 0.96, alpha: 1.0)
+        case .speaking: NSColor(calibratedRed: 0.13, green: 0.79, blue: 0.59, alpha: 1.0)
         case .confirming: NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
-        case .paused: NSColor.systemYellow
-        case .blocked, .error: NSColor.systemRed
+        case .paused: NSColor(calibratedRed: 0.92, green: 0.70, blue: 0.03, alpha: 1.0)
+        case .blocked, .error: NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0)
         }
+    }
+
+    private func drawTaskBannerIfNeeded() {
+        guard let text = taskBanner, !text.isEmpty else { return }
+        let border = borderColor(for: status, mode: mode)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: NSColor(calibratedWhite: 0.96, alpha: 1.0)
+        ]
+        let attr = NSAttributedString(string: text, attributes: attrs)
+        let textSize = attr.size()
+        let padX: CGFloat = 14
+        let padY: CGFloat = 6
+        let w = min(bounds.width - 32, textSize.width + padX * 2)
+        let h = textSize.height + padY * 2
+        let x = (bounds.width - w) * 0.5
+        let rect = CGRect(x: x, y: 18, width: w, height: h)
+        let pill = NSBezierPath(roundedRect: rect, xRadius: h * 0.5, yRadius: h * 0.5)
+        NSColor(calibratedRed: 0.07, green: 0.08, blue: 0.09, alpha: 0.90).setFill()
+        pill.fill()
+        border.withAlphaComponent(0.55).setStroke()
+        pill.lineWidth = 1.0
+        pill.stroke()
+        attr.draw(at: NSPoint(x: rect.minX + padX, y: rect.minY + padY))
     }
 
     private func draw(item: TimedInkItem, now: TimeInterval, in ctx: CGContext) {

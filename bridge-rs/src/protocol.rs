@@ -211,7 +211,11 @@ pub fn validate_pixel_point(x: f64, y: f64, w: u32, h: u32, label: &str) -> Resu
         return Err(format!("{label} coordinates contain NaN/Inf"));
     }
     if x < 0.0 || y < 0.0 || x >= w as f64 || y >= h as f64 {
-        return Err(format!("{label} ({x}, {y}) out of bounds for {w}x{h} pixels"));
+        return Err(format!(
+            "{label} ({x}, {y}) out of bounds for {w}x{h} pixels; valid capture_px range is x in 0..{}, y in 0..{}. Retry inside screen bounds.",
+            w.saturating_sub(1),
+            h.saturating_sub(1)
+        ));
     }
     Ok((x.round() as i64, y.round() as i64))
 }

@@ -16,6 +16,182 @@ public enum DiveMode: String, Codable, Sendable, CaseIterable {
     }
 }
 
+public enum SandboxPolicyPreset: String, Codable, Sendable, CaseIterable {
+    case guideOnly = "guide_only"
+    case stayOnSite = "stay_on_site"
+    case appScoped = "app_scoped"
+    case readOnlyBrowser = "read_only_browser"
+    case allowAll = "allow_all"
+
+    public var displayName: String {
+        switch self {
+        case .guideOnly: "Guide only"
+        case .stayOnSite: "Stay on site"
+        case .appScoped: "App scoped"
+        case .readOnlyBrowser: "Read only"
+        case .allowAll: "Allow all"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .guideOnly: "Guide"
+        case .stayOnSite: "Stay on site"
+        case .appScoped: "App scoped"
+        case .readOnlyBrowser: "Read only"
+        case .allowAll: "Allow all"
+        }
+    }
+
+    public var plainSummary: String {
+        switch self {
+        case .guideOnly:
+            "Shows hints and highlights on screen. Never clicks or types."
+        case .stayOnSite:
+            "Stays inside allowed domains. Blocks external links and app switching."
+        case .appScoped:
+            "Works only inside allowed apps. Blocks Terminal and other apps."
+        case .readOnlyBrowser:
+            "Reads and scrolls pages safely. Blocks submits, deletes, and uploads."
+        case .allowAll:
+            "Can use any app. Asks you before risky actions like deletes or sending."
+        }
+    }
+
+    public var mappedDiveMode: DiveMode {
+        self == .guideOnly ? .guide : .act
+    }
+}
+
+public enum TaskSpawnMode: String, Codable, Sendable, CaseIterable {
+    case oneTurn = "turn"
+    case longRunning = "task"
+
+    public var displayName: String {
+        switch self {
+        case .oneTurn: "One turn"
+        case .longRunning: "Long running"
+        }
+    }
+}
+
+public struct PolicyConfigPayload: Codable, Sendable, Equatable {
+    public var preset: SandboxPolicyPreset
+    public var allowedDomains: [String]
+    public var blockedDomains: [String]?
+    public var allowedApps: [String]
+    public var maxSteps: Int
+
+    enum CodingKeys: String, CodingKey {
+        case preset
+        case allowedDomains = "allowed_domains"
+        case blockedDomains = "blocked_domains"
+        case allowedApps = "allowed_apps"
+        case maxSteps = "max_steps"
+    }
+
+    public init(
+        preset: SandboxPolicyPreset = .stayOnSite,
+        allowedDomains: [String] = [],
+        blockedDomains: [String]? = nil,
+        allowedApps: [String] = [],
+        maxSteps: Int = 6
+    ) {
+        self.preset = preset
+        self.allowedDomains = allowedDomains
+        self.blockedDomains = blockedDomains
+        self.allowedApps = allowedApps
+        self.maxSteps = max(1, min(100, maxSteps))
+    }
+}
+
+public struct PolicyStatusWrapper: Codable, Sendable, Equatable {
+    public var policy: PolicyConfigPayload
+}
+
+public struct TaskSpawnPayload: Codable, Sendable, Equatable {
+    public var goal: String
+    public var kind: TaskSpawnMode
+    public var policy: PolicyConfigPayload?
+    public var maxSteps: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case goal, kind, policy
+        case maxSteps = "max_steps"
+    }
+
+    public init(goal: String, kind: TaskSpawnMode, policy: PolicyConfigPayload?, maxSteps: Int? = nil) {
+        self.goal = goal
+        self.kind = kind
+        self.policy = policy
+        self.maxSteps = maxSteps
+    }
+}
+
+public struct TaskControlPayload: Codable, Sendable, Equatable {
+    public var taskId: String
+    public var note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case taskId = "task_id"
+        case note
+    }
+
+    public init(taskId: String, note: String? = nil) {
+        self.taskId = taskId
+        self.note = note
+    }
+}
+
+public struct TaskSummary: Codable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var goal: String
+    public var status: String
+    public var policy: SandboxPolicyPreset
+    public var step: Int
+    public var maxSteps: Int
+    public var lastNote: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id = "task_id"
+        case goal, status
+        case policy = "policy_preset"
+        case step = "step_count"
+        case maxSteps = "max_steps"
+        case lastNote = "last_summary"
+    }
+
+    public init(
+        id: String,
+        goal: String,
+        status: String,
+        policy: SandboxPolicyPreset,
+        step: Int = 0,
+        maxSteps: Int = 6,
+        lastNote: String? = nil
+    ) {
+        self.id = id
+        self.goal = goal
+        self.status = status
+        self.policy = policy
+        self.step = step
+        self.maxSteps = maxSteps
+        self.lastNote = lastNote
+    }
+
+    public var isActive: Bool {
+        status == "queued" || status == "running" || status == "paused" || status == "confirming"
+    }
+}
+
+public struct TaskListPayload: Codable, Sendable, Equatable {
+    public var tasks: [TaskSummary]
+
+    public init(tasks: [TaskSummary]) {
+        self.tasks = tasks
+    }
+}
+
 public enum VoiceMode: String, Codable, Sendable, CaseIterable {
     case ptt
     case vad
@@ -1057,6 +1233,8 @@ public struct StatusUpdatePayload: Codable, Sendable, Equatable {
     public var ttsRate: Double?
     public var ttsDegradedReason: String?
     public var activeTask: String?
+    public var activeTaskId: String?
+    public var policyPreset: SandboxPolicyPreset?
     public var queueDepth: Int?
     public var droppedStaleFrames: Int?
     public var lastRoute: String?
@@ -1081,6 +1259,8 @@ public struct StatusUpdatePayload: Codable, Sendable, Equatable {
         case ttsRate = "tts_rate"
         case ttsDegradedReason = "tts_degraded_reason"
         case activeTask = "active_task"
+        case activeTaskId = "active_task_id"
+        case policyPreset = "policy_preset"
         case queueDepth = "queue_depth"
         case droppedStaleFrames = "dropped_stale_frames"
         case lastRoute = "last_route"
@@ -1485,6 +1665,9 @@ public enum InboundBridgeEvent: Sendable {
     case ttsError(TTSErrorPayload)
     case safetyConfirmRequest(SafetyConfirmRequest)
     case takeoverAbort(TakeoverAbortPayload)
+    case taskStatus(TaskSummary)
+    case taskList(TaskListPayload)
+    case policyState(PolicyConfigPayload)
     case auditResponse(AuditResponsePayload)
     case unknown(type: String)
 }
@@ -1547,6 +1730,14 @@ public enum ProtocolParser {
             return .safetyConfirmRequest(try decoder.decode(IPCEventEnvelope<SafetyConfirmRequest>.self, from: data).payload)
         case "takeover.abort":
             return .takeoverAbort(try decoder.decode(IPCEventEnvelope<TakeoverAbortPayload>.self, from: data).payload)
+        case "task.status":
+            return .taskStatus(try decoder.decode(IPCEventEnvelope<TaskSummary>.self, from: data).payload)
+        case "task.list":
+            return .taskList(try decoder.decode(IPCEventEnvelope<TaskListPayload>.self, from: data).payload)
+        case "policy.status":
+            return .policyState(try decoder.decode(IPCEventEnvelope<PolicyStatusWrapper>.self, from: data).payload.policy)
+        case "policy.state", "policy.get":
+            return .policyState(try decoder.decode(IPCEventEnvelope<PolicyConfigPayload>.self, from: data).payload)
         case "audit.response":
             return .auditResponse(try decoder.decode(IPCEventEnvelope<AuditResponsePayload>.self, from: data).payload)
         default:

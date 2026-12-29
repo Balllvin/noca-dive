@@ -106,6 +106,8 @@ y_px = crop_origin_y_px + (cy * crop_source_height_px / crop_image_height_px)
   {
     "session_id": "sess_01...",
     "mode": "guide",
+    "policy_preset": "guide_only",
+    "active_task_id": "",
     "action_speed": "balanced",
     "voice_mode": "ptt",
     "muted": false,
@@ -167,6 +169,8 @@ y_px = crop_origin_y_px + (cy * crop_source_height_px / crop_image_height_px)
     "asr_ready": false,
     "asr_degraded_reason": "",
     "active_task": "",
+    "active_task_id": "",
+    "policy_preset": "guide_only",
     "queue_depth": 0,
     "dropped_stale_frames": 0,
     "last_route": "fast",
@@ -405,7 +409,9 @@ See `tts/PROTOCOL.md` for full daemon semantics (`--daemon`, `SharedArrayBuffer`
     "confirm_id": "cfm_0002",
     "batch_id": "bat_0008",
     "risk_tier": "tier2_confirm",
-    "categories": ["destructive_delete"],
+    "policy_rule": "safety_tier2_confirm",
+    "policy_preset": "allow_all",
+    "categories": ["safety_tier2_confirm"],
     "summary": "Delete files using rm -rf",
     "reason": "Matched destructive shell/delete rule.",
     "untrusted_screen_flag": false,
@@ -440,7 +446,29 @@ See `tts/PROTOCOL.md` for full daemon semantics (`--daemon`, `SharedArrayBuffer`
   ```
   When received by bridge, bridge immediately cancels any in-flight generation/dispatch, rejects pending `safety.confirm_request`s with `decided_by: "takeover"`, emits `annotations.clear` if requested, and transitions to `"paused"`.
 
-### 6. Audit Drawer Read API
+### 6. Sandbox Policy and Task Spawner (Phase 4)
+
+- **`policy.set`** (`desktop -> bridge`)
+  `{ "preset": "guide_only" | "stay_on_site" | "app_scoped" | "read_only_browser" | "allow_all", "allowed_domains"?: [str], "blocked_domains"?: [str], "allowed_apps"?: [str], "max_steps"?: int, "allow_click"?: bool, "allow_type"?: bool, "allow_scroll"?: bool, "allow_hotkeys"?: bool, "allow_navigation"?: bool, "allow_app_switch"?: bool, "allow_downloads"?: bool, "allow_uploads"?: bool, "allow_external_comms"?: bool, "allow_shell"?: bool, "allow_file_delete"?: bool }`
+- **`policy.get`** (`desktop -> bridge`)
+  `{}`
+- **`policy.status`** (`bridge -> desktop`)
+  `{ "policy": { ...SandboxPolicy fields... } }`
+- **`task.spawn`** (`desktop/CLI -> bridge`)
+  `{ "goal": str, "kind": "turn" | "task", "policy"?: { ...SandboxPolicy fields... }, "max_steps"?: int }`
+  Invalid `policy` JSON or an unknown preset fails closed with an `agent.text` error event (`role: "error"`) instead of falling back to the active policy.
+- **`task.pause` / `task.resume` / `task.cancel` / `task.status`** (`desktop/CLI -> bridge`)
+  `{ "task_id": "tsk_0001" }`
+- **`task.steer`** (`desktop/CLI -> bridge`)
+  `{ "task_id": "tsk_0001", "note": "use Q4 sheet instead" }`
+- **`task.list`** (`desktop/CLI -> bridge` and `bridge -> desktop`)
+  Request `{}`; response `{ "tasks": [TaskRecord, ...] }`.
+- **`task.status`** (`bridge -> desktop`)
+  `{ "task_id": "tsk_0001", "goal": str, "kind": "turn" | "task", "policy": {...}, "policy_preset": str, "step_count": int, "max_steps": int, "status": "queued" | "running" | "paused" | "confirming" | "completed" | "failed" | "blocked" | "cancelled", "last_summary": str, "created_at_ms": int, "updated_at_ms": int, "timeline"?: [{ "step": int, "ts_ms": int, "kind": str, "summary": str, "policy_rule": str, "ok": bool }] }`
+
+Connections on `bridge.sock` that do not send `session.hello` are treated as ephemeral CLI callers, so disconnecting after `task.spawn` or `task.list` does not cancel active tasks or end the desktop session.
+
+### 7. Audit Drawer Read API
 
 - **`audit.request`** (`desktop -> bridge`)
   `{ "request_id": "aud_1", "limit": 50 }`

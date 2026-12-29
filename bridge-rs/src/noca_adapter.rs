@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::json::{self, Json};
-use crate::protocol::{validate_pixel_point, validate_pixel_rect, NdFrameMeta};
+use crate::protocol::{validate_pixel_point, NdFrameMeta};
 
 pub const NOCA_COMMON: &str = "\
 Execute the supplied step within the user's objective and constraints.
@@ -259,20 +259,37 @@ pub fn parse_gemma4_output(raw: &str) -> ParsedModelOutput {
     out
 }
 
+const SECURITY_DUP_KEYS: &[&str] = &[
+    "url", "domain", "action", "type", "command", "target", "host", "app", "keys", "key",
+    "text", "button", "space", "x", "y", "to_x", "to_y", "width", "height", "observation_id",
+    "state_id",
+];
+
 pub fn repair_json_arguments(raw: &str) -> Result<Json, String> {
+    repair_tool_arguments(raw, "")
+}
+
+pub fn repair_tool_arguments(raw: &str, tool_name: &str) -> Result<Json, String> {
+    let parse_fn = |s: &str| {
+        if tool_name == "draw_ink" {
+            json::parse_strict_dedup_identical(s, SECURITY_DUP_KEYS)
+        } else {
+            json::parse_strict(s)
+        }
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Json::Obj(BTreeMap::new()));
     }
-    let parsed = match json::parse_strict(trimmed) {
+    let parsed = match parse_fn(trimmed) {
         Ok(v) => v,
         Err(_) => {
             let cleaned = strip_trailing_commas(trimmed);
-            match json::parse_strict(&cleaned) {
+            match parse_fn(&cleaned) {
                 Ok(v) => v,
                 Err(_) => {
                     let dsl = gemma_dsl_to_json(&cleaned)?;
-                    json::parse_strict(&dsl).map_err(|e| format!("invalid repaired args JSON: {e}"))?
+                    parse_fn(&dsl).map_err(|e| format!("invalid repaired args JSON: {e}"))?
                 }
             }
         }
@@ -381,7 +398,7 @@ pub fn translate_tool_calls(calls: &[ToolCall], meta: &NdFrameMeta, fallback_con
     let mut cmd_idx = 0usize;
 
     for tc in calls {
-        let args = repair_json_arguments(&tc.arguments)?;
+        let args = repair_tool_arguments(&tc.arguments, &tc.name)?;
         turn.tool_signatures.push(format!("{}:{}", tc.name, args.to_json_string()));
         match tc.name.as_str() {
             "computer" => {}
@@ -531,11 +548,40 @@ pub fn translate_tool_calls(calls: &[ToolCall], meta: &NdFrameMeta, fallback_con
                 }
             }
             "zoom_screenshot" => {
-                let x = args.get_f64("x").ok_or("zoom_screenshot requires explicit numeric 'x'")?;
-                let y = args.get_f64("y").ok_or("zoom_screenshot requires explicit numeric 'y'")?;
-                let w = args.get_f64("width").ok_or("zoom_screenshot requires explicit numeric 'width'")?;
-                let h = args.get_f64("height").ok_or("zoom_screenshot requires explicit numeric 'height'")?;
-                let (ix, iy, iw, ih) = validate_pixel_rect(x, y, w, h, meta.capture_width_px, meta.capture_height_px)?;
+                let fw = meta.capture_width_px as i64;
+                let fh = meta.capture_height_px as i64;
+                let x = args.get_f64("x").ok_or_else(|| {
+                    format!("zoom_screenshot requires explicit numeric 'x' within 0..{} (do not omit x/y/width/height)", fw - 1)
+                })?;
+                let y = args.get_f64("y").ok_or_else(|| {
+                    format!("zoom_screenshot requires explicit numeric 'y' within 0..{} (do not omit x/y/width/height)", fh - 1)
+                })?;
+                let w = args.get_f64("width").ok_or_else(|| {
+                    format!("zoom_screenshot requires explicit numeric 'width' within 1..{fw} (do not omit x/y/width/height)")
+                })?;
+                let h = args.get_f64("height").ok_or_else(|| {
+                    format!("zoom_screenshot requires explicit numeric 'height' within 1..{fh} (do not omit x/y/width/height)")
+                })?;
+                let (ix, iy) = validate_pixel_point(x, y, meta.capture_width_px, meta.capture_height_px, "rect origin")?;
+                if !w.is_finite() || !h.is_finite() {
+                    return Err("rect dimensions non-finite".into());
+                }
+                let mut iw = w.round() as i64;
+                let mut ih = h.round() as i64;
+                if iw <= 0 || ih <= 0 {
+                    return Err(format!("rect size ({iw}x{ih}) must be > 0; pass a region inside {fw}x{fh} capture_px"));
+                }
+                if iw >= fw && ih >= fh {
+                    return Err(format!(
+                        "zoom_screenshot full-screen rect ({ix},{iy},{iw},{ih}) rejected; pass a smaller region with x+width <= {fw} and y+height <= {fh} in capture_px"
+                    ));
+                }
+                if ix + iw > fw {
+                    iw = fw - ix;
+                }
+                if iy + ih > fh {
+                    ih = fh - iy;
+                }
                 turn.inspect_req = Some(json::obj(vec![
                     ("source_frame_id", Json::Str(format!("frm_{}", meta.frame_seq))),
                     ("display_id", Json::Num(meta.display_id as f64)),

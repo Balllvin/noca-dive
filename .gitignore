@@ -2,6 +2,7 @@
 asr/target/
 asr/upstream/
 bridge-rs/target/
+sim/target/
 tts-native/*.o
 tts-native/src/*.o
 tts-native/test/*.o

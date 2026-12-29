@@ -3,7 +3,12 @@ import Foundation
 
 public struct HUDViewState: Sendable {
     public var status: DiveStatus = .idle
-    public var mode: DiveMode = .guide
+    public var mode: DiveMode = .act
+    public var spawnMode: TaskSpawnMode = .oneTurn
+    public var policy: PolicyConfigPayload = PolicyConfigPayload(preset: .stayOnSite, allowedDomains: ["example.com"], allowedApps: ["Numbers"], maxSteps: 6)
+    public var tasks: [TaskSummary] = []
+    public var steeringTaskId: String?
+
     public var voiceMode: VoiceMode = .ptt
     public var actionSpeed: ActionSpeed = .balanced
     public var muted: Bool = false
@@ -27,14 +32,23 @@ public struct HUDViewState: Sendable {
     public var permissions: PermissionSnapshot = PermissionSnapshot(screenRecording: false, accessibility: false, microphoneStatus: "not_determined")
     public var pendingConfirm: SafetyConfirmRequest?
     public var confirmRemainingSeconds: Int = 0
-    public var auditEntries: [AuditWireEntry] = []
     public var warning: String = ""
 
     public init() {}
+
+    public var hasActiveRun: Bool {
+        status == .listening || status == .thinking || status == .acting || status == .speaking || status == .confirming
+            || tasks.contains(where: { $0.isActive })
+    }
 }
 
 public protocol DiveHUDDelegate: AnyObject {
-    @MainActor func hudDidSelectMode(_ mode: DiveMode)
+    @MainActor func hudDidSubmitPrompt(_ text: String, spawnMode: TaskSpawnMode, policy: PolicyConfigPayload, steeringTaskId: String?)
+    @MainActor func hudDidUpdatePolicy(_ policy: PolicyConfigPayload)
+    @MainActor func hudDidSelectSpawnMode(_ spawnMode: TaskSpawnMode)
+    @MainActor func hudDidTaskAction(taskId: String, action: String)
+    @MainActor func hudDidBeginSteer(taskId: String)
+    @MainActor func hudDidCancelSteer()
     @MainActor func hudDidSelectVoiceMode(_ voiceMode: VoiceMode)
     @MainActor func hudDidSelectActionSpeed(_ speed: ActionSpeed)
     @MainActor func hudDidToggleMute()
@@ -44,18 +58,104 @@ public protocol DiveHUDDelegate: AnyObject {
     @MainActor func hudDidToggleTTSMute()
     @MainActor func hudDidClickTTSStop()
     @MainActor func hudDidClickStop()
-    @MainActor func hudDidSubmitText(_ text: String)
     @MainActor func hudDidRespondConfirm(confirmId: String, decision: String)
     @MainActor func hudDidClickPermission(_ kind: PermissionKind)
-    @MainActor func hudDidRequestAuditRefresh()
 }
 
-/// Non-activating borderless floating NSPanel that can become key when the user
-/// presses `Cmd+D` or clicks the draft text field, while remaining excluded from
-/// ScreenCaptureKit captures (`sharingType = .none`).
+private enum DivePalette {
+    static let shellBg = NSColor(calibratedRed: 0.075, green: 0.078, blue: 0.090, alpha: 0.92)
+    static let shellBorder = NSColor(calibratedWhite: 1.0, alpha: 0.11)
+    static let hairline = NSColor(calibratedWhite: 1.0, alpha: 0.09)
+    static let subtleFill = NSColor(calibratedWhite: 1.0, alpha: 0.07)
+    static let primaryText = NSColor(calibratedRed: 0.96, green: 0.965, blue: 0.975, alpha: 1.0)
+    static let secondaryText = NSColor(calibratedRed: 0.72, green: 0.74, blue: 0.78, alpha: 1.0)
+    static let mutedText = NSColor(calibratedRed: 0.59, green: 0.62, blue: 0.67, alpha: 1.0)
+    static let accentBlue = NSColor(calibratedRed: 0.18, green: 0.44, blue: 0.92, alpha: 1.0)
+    static let dangerRed = NSColor(calibratedRed: 0.78, green: 0.22, blue: 0.22, alpha: 1.0)
+    static let approveGreen = NSColor(calibratedRed: 0.12, green: 0.54, blue: 0.30, alpha: 1.0)
+    static let amberTint = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.075)
+    static let amberBorder = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.34)
+    static let amberText = NSColor(calibratedRed: 0.99, green: 0.84, blue: 0.45, alpha: 1.0)
+    static let amberIcon = NSColor(calibratedRed: 0.98, green: 0.70, blue: 0.14, alpha: 1.0)
+    static let okGreen = NSColor(calibratedRed: 0.22, green: 0.82, blue: 0.50, alpha: 1.0)
+    static let cyan = NSColor(calibratedRed: 0.13, green: 0.72, blue: 0.81, alpha: 1.0)
+    static let mint = NSColor(calibratedRed: 0.13, green: 0.79, blue: 0.59, alpha: 1.0)
+}
+
 private final class FloatingHUDPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+}
+
+private final class HairlineView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = DivePalette.hairline.cgColor
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 1).isActive = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+private final class StyledPillButton: NSButton {
+    init(title: String, fillColor: NSColor, textColor: NSColor, target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        bezelStyle = .regularSquare
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.backgroundColor = fillColor.cgColor
+        self.target = target
+        self.action = action
+        setStyledTitle(title, color: textColor, weight: .semibold, size: 12.5)
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 30).isActive = true
+        contentTintColor = textColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setStyledTitle(_ title: String, color: NSColor, weight: NSFont.Weight = .medium, size: CGFloat = 12.5) {
+        attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: size, weight: weight),
+            .foregroundColor: color
+        ])
+    }
+
+    func setFill(_ color: NSColor) {
+        layer?.backgroundColor = color.cgColor
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: max(base.width + 20, 56), height: 30)
+    }
+}
+
+private final class FlatTextField: NSTextField {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        isBordered = false
+        drawsBackground = false
+        focusRingType = .none
+        textColor = DivePalette.primaryText
+        font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        lineBreakMode = .byTruncatingTail
+        usesSingleLineMode = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
 }
 
 @MainActor
@@ -66,53 +166,79 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
     private let effectView = NSVisualEffectView()
     private let rootStack = NSStackView()
 
+    // Collapsed top command bar (<= 3 primary controls)
     private let statusDot = NSView()
-    private let statusLabel = NSTextField(labelWithString: "Idle")
-    private let dryRunBadge = NSTextField(labelWithString: "Dry run")
-    private let modeControl = NSSegmentedControl(labels: ["Guide", "Act"], trackingMode: .selectOne, target: nil, action: nil)
-    private let pttButton = NSButton(title: "PTT", target: nil, action: nil)
-    private let muteButton = NSButton()
-    private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
+    private let promptField = FlatTextField()
+    private let quickPolicyPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let primaryButton: StyledPillButton
     private let expandButton = NSButton()
 
-    private let confirmContainer = NSView()
-    private let confirmTitleLabel = NSTextField(wrappingLabelWithString: "")
-    private let confirmMetaLabel = NSTextField(labelWithString: "")
-    private let confirmRejectButton = NSButton(title: "Reject", target: nil, action: nil)
-    private let confirmRejectStopButton = NSButton(title: "Reject & Stop", target: nil, action: nil)
-    private let confirmApproveButton = NSButton(title: "Approve", target: nil, action: nil)
+    // Steer banner (shown inline only when steering an active task)
+    private let steerBar = NSStackView()
+    private let steerLabel = NSTextField(labelWithString: "")
+    private let steerCancelButton = NSButton(title: "Cancel", target: nil, action: nil)
 
-    private let drawerContainer = NSStackView()
-    private let speedControl = NSSegmentedControl(labels: ["Deliberate", "Balanced", "Fast"], trackingMode: .selectOne, target: nil, action: nil)
-    private let voiceControl = NSSegmentedControl(labels: ["PTT", "VAD"], trackingMode: .selectOne, target: nil, action: nil)
+    // High-stakes single approval card
+    private let confirmCard = NSView()
+    private let confirmTitleLabel = NSTextField(wrappingLabelWithString: "")
+    private let confirmRuleLabel = NSTextField(wrappingLabelWithString: "")
+    private let confirmCountdownLabel = NSTextField(labelWithString: "")
+    private let confirmDenyButton: StyledPillButton
+    private let confirmStopButton: StyledPillButton
+    private let confirmAllowButton: StyledPillButton
+
+    // Expanded workspace drawer
+    private let drawerStack = NSStackView()
+    private let spawnModeControl = NSSegmentedControl(labels: ["One turn", "Long running"], trackingMode: .selectOne, target: nil, action: nil)
+    private let stepCountLabel = NSTextField(labelWithString: "Max 6 steps")
+    private let stepCountStepper = NSStepper()
+    private let stepCapRow = NSStackView()
+
+    private let drawerPolicyPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let scopeRow = NSStackView()
+    private let scopeTitleLabel = NSTextField(labelWithString: "Allowed domains")
+    private let scopeFieldContainer = NSView()
+    private let scopeField = FlatTextField()
+    private let policySummaryLabel = NSTextField(wrappingLabelWithString: "")
+
+    private let tasksSection = NSStackView()
+    private let tasksListStack = NSStackView()
+    private let emptyTasksLabel = NSTextField(labelWithString: "No tasks running. Type an instruction above and press Return.")
+
+    // Optional collapsible: Voice & audio
+    private let voiceToggleButton = NSButton()
+    private let voiceDrawer = NSStackView()
+    private let voiceModeControl = NSSegmentedControl(labels: ["PTT", "VAD"], trackingMode: .selectOne, target: nil, action: nil)
+    private let pttButton = NSButton(title: "Hold to speak", target: nil, action: nil)
+    private let micMuteButton = NSButton()
+    private let transcriptLabel = NSTextField(wrappingLabelWithString: "Ready for voice input.")
+    private let micWarningLabel = NSTextField(wrappingLabelWithString: "")
     private let ttsVoicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let ttsRateStepper = NSStepper()
     private let ttsRateLabel = NSTextField(labelWithString: "1.00x")
+    private let ttsRateStepper = NSStepper()
     private let ttsMuteButton = NSButton()
     private let ttsStopButton = NSButton()
-    private let micWarningPill = NSView()
-    private let micWarningLabel = NSTextField(labelWithString: "")
-    private let connLabel = NSTextField(labelWithString: "Bridge offline")
-    private let transcriptLabel = NSTextField(wrappingLabelWithString: "Ready for voice or text input.")
-    private let agentLabel = NSTextField(wrappingLabelWithString: "")
-    private let draftField = NSTextField()
-    private let sendButton = NSButton(title: "Send", target: nil, action: nil)
-    private let permScreenButton = NSButton(title: "Screen", target: nil, action: nil)
-    private let permAccessButton = NSButton(title: "Access", target: nil, action: nil)
-    private let permMicButton = NSButton(title: "Mic", target: nil, action: nil)
-    private let auditToggleButton = NSButton(title: "Recent actions", target: nil, action: nil)
-    private let auditScroll = NSScrollView()
-    private let auditTextView = NSTextView()
+
+    // Optional collapsible: Permissions
+    private let permToggleButton = NSButton()
+    private let permDrawer = NSStackView()
+    private let permScreenButton = NSButton()
+    private let permAccessButton = NSButton()
+    private let permMicButton = NSButton()
+
+    private let hintLabel = NSTextField(labelWithString: "Ctrl+Space toggle  |  Cmd+D focus  |  Esc x2 stop")
 
     private var isExpanded = false
-    private var showAudit = false
+    private var voiceDrawerOpen = false
+    private var permDrawerOpen = false
     private var currentState = HUDViewState()
     private var currentConfirmId: String?
 
-    private let hudWidth: CGFloat = 468
+    private let hudWidth: CGFloat = 560
+    private let innerWidth: CGFloat = 532
 
     public override init() {
-        let initialFrame = NSRect(x: 40, y: 40, width: 468, height: 52)
+        let initialFrame = NSRect(x: 40, y: 40, width: 560, height: 52)
         let panel = FloatingHUDPanel(
             contentRect: initialFrame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -130,6 +256,11 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
         panel.hidesOnDeactivate = false
         self.panel = panel
 
+        self.primaryButton = StyledPillButton(title: "Run", fillColor: DivePalette.accentBlue, textColor: .white, target: nil, action: nil)
+        self.confirmDenyButton = StyledPillButton(title: "Deny", fillColor: DivePalette.subtleFill, textColor: DivePalette.primaryText, target: nil, action: nil)
+        self.confirmStopButton = StyledPillButton(title: "Stop task", fillColor: DivePalette.subtleFill, textColor: DivePalette.primaryText, target: nil, action: nil)
+        self.confirmAllowButton = StyledPillButton(title: "Allow once", fillColor: DivePalette.approveGreen, textColor: .white, target: nil, action: nil)
+
         super.init()
         buildUI()
         positionTopCenter()
@@ -138,97 +269,145 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
 
     public var windowNumber: Int { panel.windowNumber }
     public var isDraftFieldFocused: Bool {
-        guard let editor = draftField.currentEditor() else { return false }
-        return panel.firstResponder === editor || panel.firstResponder === draftField
+        guard let editor = promptField.currentEditor() else { return false }
+        return panel.firstResponder === editor || panel.firstResponder === promptField
     }
 
-    public func show() {
-        panel.orderFrontRegardless()
+    public var reduceMotionEnabled: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
 
-    public func hide() {
-        panel.orderOut(nil)
-    }
+    public func show() { panel.orderFrontRegardless() }
+    public func hide() { panel.orderOut(nil) }
 
     public func setExpanded(_ expanded: Bool) {
         isExpanded = expanded
-        drawerContainer.isHidden = !expanded
-        let symbol = expanded ? "chevron.up" : "chevron.down"
-        expandButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: expanded ? "Collapse" : "Expand")
+        drawerStack.isHidden = !expanded
+        quickPolicyPopup.isHidden = expanded
+        let sym = expanded ? "chevron.up" : "chevron.down"
+        expandButton.image = NSImage(systemSymbolName: sym, accessibilityDescription: expanded ? "Collapse" : "Expand")
+        resizeToFit(preserveTopEdge: true)
+    }
+
+    public func setVoiceDrawerOpen(_ open: Bool) {
+        voiceDrawerOpen = open
+        voiceDrawer.isHidden = !open
+        updateDisclosureButton(voiceToggleButton, title: "Voice and audio", expanded: open)
+        resizeToFit(preserveTopEdge: true)
+    }
+
+    public func setPermissionsDrawerOpen(_ open: Bool) {
+        permDrawerOpen = open
+        permDrawer.isHidden = !open
+        updateDisclosureButton(permToggleButton, title: "Permissions", expanded: open)
         resizeToFit(preserveTopEdge: true)
     }
 
     public func focusDraftField() {
-        if !isExpanded {
-            setExpanded(true)
-        }
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-        panel.makeFirstResponder(draftField)
+        panel.makeFirstResponder(promptField)
     }
 
     public func clearDraftField() {
-        draftField.stringValue = ""
-    }
-
-    public func setShowAudit(_ visible: Bool) {
-        showAudit = visible
-        auditScroll.isHidden = !visible
-        updateAuditToggleTitle(visible: visible)
-        if visible {
-            delegate?.hudDidRequestAuditRefresh()
-        }
-        resizeToFit(preserveTopEdge: true)
-    }
-
-    private func updateAuditToggleTitle(visible: Bool) {
-        auditToggleButton.attributedTitle = NSAttributedString(
-            string: visible ? "Hide actions" : "Recent actions",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
-                .foregroundColor: NSColor(calibratedWhite: 0.94, alpha: 1.0)
-            ]
-        )
+        promptField.stringValue = ""
     }
 
     public func applyState(_ state: HUDViewState) {
         currentState = state
+        let isRunning = state.hasActiveRun
 
-        statusDot.layer?.backgroundColor = statusColor(state.status).cgColor
-        statusLabel.stringValue = state.status.displayName
-        dryRunBadge.isHidden = !state.dryRun
+        statusDot.layer?.backgroundColor = statusColor(state.status, preset: state.policy.preset).cgColor
+        statusDot.setAccessibilityLabel(state.status.displayName)
 
-        modeControl.selectedSegment = state.mode == .guide ? 0 : 1
-        voiceControl.selectedSegment = state.voiceMode == .ptt ? 0 : 1
-        switch state.actionSpeed {
-        case .deliberate: speedControl.selectedSegment = 0
-        case .balanced: speedControl.selectedSegment = 1
-        case .fast: speedControl.selectedSegment = 2
+        if let steering = state.steeringTaskId {
+            steerBar.isHidden = false
+            let title = state.tasks.first(where: { $0.id == steering })?.goal ?? steering
+            steerLabel.stringValue = "Steering: \(title)"
+            promptField.placeholderString = "Send steering note..."
+            primaryButton.setStyledTitle("Steer", color: .white, weight: .semibold)
+            primaryButton.setFill(DivePalette.accentBlue)
+        } else {
+            steerBar.isHidden = true
+            promptField.placeholderString = "Tell NOCA what to do..."
+            if isRunning {
+                primaryButton.setStyledTitle("Stop", color: .white, weight: .semibold)
+                primaryButton.setFill(DivePalette.dangerRed)
+            } else {
+                primaryButton.setStyledTitle("Run", color: .white, weight: .semibold)
+                primaryButton.setFill(DivePalette.accentBlue)
+            }
         }
 
+        syncPolicyPopups(preset: state.policy.preset)
+        spawnModeControl.selectedSegment = state.spawnMode == .oneTurn ? 0 : 1
+        stepCapRow.isHidden = state.spawnMode != .longRunning
+        stepCountStepper.integerValue = max(1, min(50, state.policy.maxSteps))
+        stepCountLabel.stringValue = "Max \(stepCountStepper.integerValue) steps"
+        policySummaryLabel.stringValue = state.policy.preset.plainSummary
+
+        switch state.policy.preset {
+        case .stayOnSite:
+            scopeRow.isHidden = false
+            scopeTitleLabel.stringValue = "Allowed domains"
+            scopeField.placeholderString = "example.com, docs.apple.com"
+            if panel.firstResponder !== scopeField.currentEditor() {
+                scopeField.stringValue = state.policy.allowedDomains.joined(separator: ", ")
+            }
+        case .appScoped:
+            scopeRow.isHidden = false
+            scopeTitleLabel.stringValue = "Allowed apps"
+            scopeField.placeholderString = "Numbers, Safari"
+            if panel.firstResponder !== scopeField.currentEditor() {
+                scopeField.stringValue = state.policy.allowedApps.joined(separator: ", ")
+            }
+        case .guideOnly, .readOnlyBrowser, .allowAll:
+            scopeRow.isHidden = true
+        }
+
+        rebuildTasksList(state.tasks)
+
+        // Voice & audio drawer
+        voiceModeControl.selectedSegment = state.voiceMode == .ptt ? 0 : 1
         pttButton.isHidden = state.voiceMode != .ptt
-        pttButton.title = state.pttActive ? "Listening" : "PTT"
-        pttButton.contentTintColor = state.pttActive ? NSColor.systemBlue : NSColor.labelColor
+        pttButton.attributedTitle = NSAttributedString(
+            string: state.pttActive ? "Listening" : "Speak",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: state.pttActive ? DivePalette.accentBlue : DivePalette.primaryText
+            ]
+        )
+        let micSym = state.muted ? "mic.slash.fill" : "mic.fill"
+        micMuteButton.image = NSImage(systemSymbolName: micSym, accessibilityDescription: state.muted ? "Unmute microphone" : "Mute microphone")
+        micMuteButton.contentTintColor = state.muted ? DivePalette.dangerRed : DivePalette.secondaryText
 
-        let micSymbol = state.muted ? "mic.slash.fill" : "mic.fill"
-        muteButton.image = NSImage(systemSymbolName: micSymbol, accessibilityDescription: state.muted ? "Unmute" : "Mute")
-        muteButton.contentTintColor = state.muted ? NSColor.systemRed : NSColor.secondaryLabelColor
+        if !state.transcriptPartial.isEmpty {
+            transcriptLabel.stringValue = state.transcriptPartial
+            transcriptLabel.textColor = DivePalette.secondaryText
+        } else if !state.transcriptFinal.isEmpty {
+            transcriptLabel.stringValue = state.transcriptFinal
+            transcriptLabel.textColor = DivePalette.primaryText
+        } else {
+            transcriptLabel.stringValue = state.voiceMode == .ptt
+                ? "Tap Speak when ready. Audio stays local."
+                : "Continuous VAD listening is active."
+            transcriptLabel.textColor = DivePalette.mutedText
+        }
 
-        let connParts: [String] = [
-            state.bridgeConnected ? "Bridge connected" : "Bridge offline",
-            state.modelReady ? "NOCA ready" : "Model idle",
-            state.asrReady ? "TinyASR ready" : (state.asrDegradedReason.isEmpty ? "ASR offline" : "ASR off"),
-            state.ttsReady ? "NeuTTS ready" : (state.ttsDegradedReason.isEmpty ? "TTS offline" : "TTS off")
-        ]
-        connLabel.stringValue = connParts.joined(separator: "  |  ")
+        if !state.micSilentWarning.isEmpty {
+            micWarningLabel.stringValue = state.micSilentWarning
+            micWarningLabel.isHidden = false
+        } else {
+            micWarningLabel.isHidden = true
+        }
 
-        let usableVoices = state.ttsVoices.filter { $0.installed != false }
-        let displayedVoices = usableVoices.isEmpty ? kDefaultTTSVoices : usableVoices
-        let desiredIds = displayedVoices.map(\.id)
+        let installed = state.ttsVoices.filter { $0.installed != false }
+        let choices = installed.isEmpty ? kDefaultTTSVoices : installed
         let existingIds = ttsVoicePopup.itemArray.compactMap { $0.representedObject as? String }
+        let desiredIds = choices.map(\.id)
         if existingIds != desiredIds {
             ttsVoicePopup.removeAllItems()
-            for v in displayedVoices {
+            for v in choices {
                 ttsVoicePopup.addItem(withTitle: v.label)
                 ttsVoicePopup.lastItem?.representedObject = v.id
             }
@@ -236,62 +415,33 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
         if let idx = desiredIds.firstIndex(of: state.ttsVoice) {
             ttsVoicePopup.selectItem(at: idx)
         }
-        let clampedRate = Double(PCMDecoder.clampRate(state.ttsRate))
-        let roundedRate = (clampedRate * 20.0).rounded() / 20.0
+        let roundedRate = (Double(PCMDecoder.clampRate(state.ttsRate)) * 20.0).rounded() / 20.0
         ttsRateStepper.doubleValue = roundedRate
         ttsRateLabel.stringValue = String(format: "%.2fx", roundedRate)
-
-        let spkSymbol = state.ttsMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
-        ttsMuteButton.image = NSImage(systemSymbolName: spkSymbol, accessibilityDescription: state.ttsMuted ? "Unmute voice output" : "Mute voice output")
-        ttsMuteButton.contentTintColor = state.ttsMuted ? NSColor.systemRed : NSColor.secondaryLabelColor
+        let spkSym = state.ttsMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        ttsMuteButton.image = NSImage(systemSymbolName: spkSym, accessibilityDescription: state.ttsMuted ? "Unmute audio" : "Mute audio")
+        ttsMuteButton.contentTintColor = state.ttsMuted ? DivePalette.dangerRed : DivePalette.secondaryText
         ttsStopButton.isHidden = !state.ttsSpeaking
 
-        if !state.micSilentWarning.isEmpty {
-            micWarningLabel.stringValue = state.micSilentWarning
-            micWarningPill.isHidden = false
-        } else {
-            micWarningPill.isHidden = true
-        }
+        // Permissions
+        updatePermissionButton(permScreenButton, label: "Screen", granted: state.permissions.screenRecording)
+        updatePermissionButton(permAccessButton, label: "Accessibility", granted: state.permissions.accessibility)
+        updatePermissionButton(permMicButton, label: "Microphone", granted: state.permissions.microphoneGranted)
 
-        if !state.transcriptPartial.isEmpty {
-            transcriptLabel.stringValue = state.transcriptPartial
-            transcriptLabel.textColor = NSColor.secondaryLabelColor
-        } else if !state.transcriptFinal.isEmpty {
-            transcriptLabel.stringValue = state.transcriptFinal
-            transcriptLabel.textColor = NSColor.labelColor
-        } else {
-            transcriptLabel.stringValue = state.voiceMode == .ptt ? "Hold or tap PTT to speak, or press Cmd+D to type." : "Continuous VAD listening active."
-            transcriptLabel.textColor = NSColor.tertiaryLabelColor
-        }
-
-        if !state.agentText.isEmpty {
-            agentLabel.stringValue = state.agentText
-            agentLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.80, blue: 0.98, alpha: 1.0)
-            agentLabel.isHidden = false
-        } else if !state.warning.isEmpty {
-            agentLabel.stringValue = state.warning
-            agentLabel.textColor = NSColor.systemYellow
-            agentLabel.isHidden = false
-        } else {
-            agentLabel.isHidden = true
-        }
-
-        updatePermissionPill(permScreenButton, label: "Screen", granted: state.permissions.screenRecording)
-        updatePermissionPill(permAccessButton, label: "Access", granted: state.permissions.accessibility)
-        updatePermissionPill(permMicButton, label: "Mic", granted: state.permissions.microphoneGranted)
-
+        // Approval card
         if let confirm = state.pendingConfirm {
             currentConfirmId = confirm.confirmId
-            confirmContainer.isHidden = false
+            confirmCard.isHidden = false
             confirmTitleLabel.stringValue = confirm.summary
-            let flagNote = confirm.untrustedScreenFlag == true ? "  |  Untrusted screen text detected" : ""
-            confirmMetaLabel.stringValue = "\(confirm.riskTier)  |  Default reject in \(max(0, state.confirmRemainingSeconds))s\(flagNote)"
+            let detail = confirm.reason?.isEmpty == false ? confirm.reason! : confirm.riskTier
+            let injectNote = confirm.untrustedScreenFlag == true ? " (untrusted screen text flagged)" : ""
+            confirmRuleLabel.stringValue = "\(detail)\(injectNote)"
+            confirmCountdownLabel.stringValue = "Denies automatically in \(max(0, state.confirmRemainingSeconds))s"
         } else {
             currentConfirmId = nil
-            confirmContainer.isHidden = true
+            confirmCard.isHidden = true
         }
 
-        renderAuditEntries(state.auditEntries)
         resizeToFit(preserveTopEdge: true)
     }
 
@@ -310,25 +460,39 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
         }
     }
 
+    // MARK: - Build UI
+
     private func buildUI() {
         effectView.frame = NSRect(x: 0, y: 0, width: hudWidth, height: 52)
         effectView.autoresizingMask = [.width, .height]
         effectView.material = .hudWindow
         effectView.state = .active
         effectView.blendingMode = .behindWindow
+        effectView.appearance = NSAppearance(named: .darkAqua)
         effectView.wantsLayer = true
-        effectView.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.88).cgColor
+        effectView.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.065, blue: 0.08, alpha: 0.96).cgColor
         effectView.layer?.cornerRadius = 14
         effectView.layer?.masksToBounds = true
         effectView.layer?.borderWidth = 1
-        effectView.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.14).cgColor
-        effectView.appearance = NSAppearance(named: .darkAqua)
+        effectView.layer?.borderColor = DivePalette.shellBorder.cgColor
         panel.contentView = effectView
+
+        let tintView = NSView()
+        tintView.wantsLayer = true
+        tintView.layer?.backgroundColor = NSColor(calibratedRed: 0.075, green: 0.080, blue: 0.095, alpha: 0.72).cgColor
+        tintView.translatesAutoresizingMaskIntoConstraints = false
+        effectView.addSubview(tintView)
+        NSLayoutConstraint.activate([
+            tintView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
+            tintView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
+            tintView.topAnchor.constraint(equalTo: effectView.topAnchor),
+            tintView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor)
+        ])
 
         rootStack.orientation = .vertical
         rootStack.alignment = .leading
-        rootStack.spacing = 8
-        rootStack.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        rootStack.spacing = 10
+        rootStack.edgeInsets = NSEdgeInsets(top: 11, left: 14, bottom: 11, right: 14)
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         effectView.addSubview(rootStack)
 
@@ -340,207 +504,359 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
             rootStack.widthAnchor.constraint(equalToConstant: hudWidth)
         ])
 
-        let headerRow = buildHeaderRow()
-        rootStack.addArrangedSubview(headerRow)
-        headerRow.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
+        let topBar = buildCollapsedBar()
+        rootStack.addArrangedSubview(topBar)
+        topBar.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
 
-        buildConfirmBar()
-        rootStack.addArrangedSubview(confirmContainer)
-        confirmContainer.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
+        buildSteerBar()
+        rootStack.addArrangedSubview(steerBar)
+        steerBar.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        buildConfirmCard()
+        rootStack.addArrangedSubview(confirmCard)
+        confirmCard.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
 
         buildDrawer()
-        rootStack.addArrangedSubview(drawerContainer)
-        drawerContainer.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
+        rootStack.addArrangedSubview(drawerStack)
+        drawerStack.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
     }
 
-    private func buildHeaderRow() -> NSStackView {
+    private func buildCollapsedBar() -> NSStackView {
         statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 4.5
-        statusDot.layer?.backgroundColor = NSColor.systemGray.cgColor
+        statusDot.layer?.cornerRadius = 4
+        statusDot.layer?.backgroundColor = DivePalette.mutedText.cgColor
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            statusDot.widthAnchor.constraint(equalToConstant: 9),
-            statusDot.heightAnchor.constraint(equalToConstant: 9)
+            statusDot.widthAnchor.constraint(equalToConstant: 8),
+            statusDot.heightAnchor.constraint(equalToConstant: 8)
         ])
 
-        statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        statusLabel.textColor = .labelColor
-        statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+        promptField.placeholderAttributedString = NSAttributedString(
+            string: "Tell NOCA what to do...",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13.5, weight: .regular),
+                .foregroundColor: DivePalette.mutedText
+            ]
+        )
+        promptField.delegate = self
+        promptField.target = self
+        promptField.action = #selector(primaryClicked)
+        promptField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        promptField.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        dryRunBadge.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .medium)
-        dryRunBadge.textColor = NSColor(calibratedRed: 0.98, green: 0.75, blue: 0.14, alpha: 1.0)
-        dryRunBadge.setContentHuggingPriority(.required, for: .horizontal)
-        dryRunBadge.isHidden = true
+        configurePolicyPopup(quickPolicyPopup, action: #selector(quickPolicyChanged))
+        quickPolicyPopup.widthAnchor.constraint(equalToConstant: 112).isActive = true
 
-        modeControl.segmentStyle = .rounded
-        modeControl.controlSize = .small
-        modeControl.target = self
-        modeControl.action = #selector(modeChanged)
-        modeControl.setWidth(52, forSegment: 0)
-        modeControl.setWidth(44, forSegment: 1)
-
-        pttButton.bezelStyle = .rounded
-        pttButton.controlSize = .small
-        pttButton.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        pttButton.target = self
-        pttButton.action = #selector(pttToggled)
-
-        muteButton.isBordered = false
-        muteButton.imagePosition = .imageOnly
-        muteButton.target = self
-        muteButton.action = #selector(muteToggled)
-        muteButton.translatesAutoresizingMaskIntoConstraints = false
-        muteButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
-
-        stopButton.bezelStyle = .rounded
-        stopButton.controlSize = .small
-        stopButton.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        stopButton.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop")?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [.white]))
-        stopButton.imagePosition = .imageLeading
-        stopButton.bezelColor = NSColor(calibratedRed: 0.72, green: 0.18, blue: 0.18, alpha: 1.0)
-        stopButton.contentTintColor = .white
-        stopButton.attributedTitle = NSAttributedString(string: "Stop", attributes: [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ])
-        stopButton.target = self
-        stopButton.action = #selector(stopClicked)
+        primaryButton.target = self
+        primaryButton.action = #selector(primaryClicked)
 
         expandButton.isBordered = false
         expandButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "Expand")
         expandButton.imagePosition = .imageOnly
-        expandButton.contentTintColor = NSColor.secondaryLabelColor
+        expandButton.contentTintColor = DivePalette.secondaryText
         expandButton.target = self
         expandButton.action = #selector(expandToggled)
         expandButton.translatesAutoresizingMaskIntoConstraints = false
-        expandButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
+        NSLayoutConstraint.activate([
+            expandButton.widthAnchor.constraint(equalToConstant: 24),
+            expandButton.heightAnchor.constraint(equalToConstant: 24)
+        ])
 
-        let spacer = NSView()
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-
-        let row = NSStackView(views: [statusDot, statusLabel, dryRunBadge, spacer, modeControl, pttButton, muteButton, stopButton, expandButton])
+        let row = NSStackView(views: [statusDot, promptField, quickPolicyPopup, primaryButton, expandButton])
         row.orientation = .horizontal
         row.alignment = .centerY
-        row.spacing = 6
+        row.spacing = 10
         row.translatesAutoresizingMaskIntoConstraints = false
-        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
+        row.heightAnchor.constraint(equalToConstant: 30).isActive = true
         return row
     }
 
-    private func buildConfirmBar() {
-        confirmContainer.wantsLayer = true
-        confirmContainer.layer?.cornerRadius = 10
-        confirmContainer.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.14).cgColor
-        confirmContainer.layer?.borderWidth = 1
-        confirmContainer.layer?.borderColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.55).cgColor
-        confirmContainer.isHidden = true
-        confirmContainer.translatesAutoresizingMaskIntoConstraints = false
+    private func buildSteerBar() {
+        steerLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        steerLabel.textColor = DivePalette.cyan
+        steerLabel.lineBreakMode = .byTruncatingTail
+        steerCancelButton.isBordered = false
+        steerCancelButton.target = self
+        steerCancelButton.action = #selector(cancelSteerClicked)
+        steerCancelButton.attributedTitle = NSAttributedString(string: "Cancel", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: DivePalette.secondaryText
+        ])
+        let spacer = NSView()
+        steerBar.setViews([steerLabel, spacer, steerCancelButton], in: .leading)
+        steerBar.orientation = .horizontal
+        steerBar.alignment = .centerY
+        steerBar.spacing = 8
+        steerBar.isHidden = true
+    }
+
+    private func buildConfirmCard() {
+        confirmCard.wantsLayer = true
+        confirmCard.layer?.cornerRadius = 10
+        confirmCard.layer?.backgroundColor = DivePalette.amberTint.cgColor
+        confirmCard.layer?.borderWidth = 0.75
+        confirmCard.layer?.borderColor = DivePalette.amberBorder.cgColor
+        confirmCard.isHidden = true
+        confirmCard.translatesAutoresizingMaskIntoConstraints = false
 
         let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Confirmation required")
-        icon.contentTintColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.16, alpha: 1.0)
+        icon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Approval required")
+        icon.contentTintColor = DivePalette.amberIcon
         icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
-
-        confirmTitleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        confirmTitleLabel.textColor = .white
-        confirmTitleLabel.lineBreakMode = .byWordWrapping
-
-        confirmMetaLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        confirmMetaLabel.textColor = NSColor(calibratedRed: 0.98, green: 0.85, blue: 0.52, alpha: 1.0)
-
-        confirmRejectButton.bezelStyle = .rounded
-        confirmRejectButton.controlSize = .small
-        confirmRejectButton.target = self
-        confirmRejectButton.action = #selector(confirmRejectClicked)
-
-        confirmRejectStopButton.bezelStyle = .rounded
-        confirmRejectStopButton.controlSize = .small
-        confirmRejectStopButton.target = self
-        confirmRejectStopButton.action = #selector(confirmRejectStopClicked)
-
-        confirmApproveButton.bezelStyle = .rounded
-        confirmApproveButton.controlSize = .small
-        confirmApproveButton.keyEquivalent = ""
-        confirmApproveButton.bezelColor = NSColor(calibratedRed: 0.12, green: 0.56, blue: 0.28, alpha: 1.0)
-        confirmApproveButton.contentTintColor = .white
-        confirmApproveButton.attributedTitle = NSAttributedString(string: "Approve", attributes: [
-            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-            .foregroundColor: NSColor.white
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16)
         ])
-        confirmApproveButton.target = self
-        confirmApproveButton.action = #selector(confirmApproveClicked)
 
-        let btnRow = NSStackView(views: [confirmRejectButton, confirmRejectStopButton, confirmApproveButton])
-        btnRow.orientation = .horizontal
-        btnRow.spacing = 6
+        confirmTitleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        confirmTitleLabel.textColor = DivePalette.primaryText
+        confirmTitleLabel.preferredMaxLayoutWidth = innerWidth - 52
 
-        let topRow = NSStackView(views: [icon, confirmTitleLabel])
-        topRow.orientation = .horizontal
-        topRow.alignment = .top
-        topRow.spacing = 6
+        confirmRuleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        confirmRuleLabel.textColor = DivePalette.amberText
+        confirmRuleLabel.preferredMaxLayoutWidth = innerWidth - 28
 
-        let inner = NSStackView(views: [topRow, confirmMetaLabel, btnRow])
+        confirmCountdownLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        confirmCountdownLabel.textColor = DivePalette.secondaryText
+
+        confirmDenyButton.target = self
+        confirmDenyButton.action = #selector(confirmDenyClicked)
+        confirmStopButton.target = self
+        confirmStopButton.action = #selector(confirmStopClicked)
+        confirmAllowButton.target = self
+        confirmAllowButton.action = #selector(confirmAllowClicked)
+
+        let titleRow = NSStackView(views: [icon, confirmTitleLabel])
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = 8
+
+        let spacer = NSView()
+        let actionRow = NSStackView(views: [confirmCountdownLabel, spacer, confirmDenyButton, confirmStopButton, confirmAllowButton])
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
+        actionRow.spacing = 8
+        actionRow.widthAnchor.constraint(equalToConstant: innerWidth - 28).isActive = true
+
+        let inner = NSStackView(views: [titleRow, confirmRuleLabel, actionRow])
         inner.orientation = .vertical
         inner.alignment = .leading
-        inner.spacing = 5
-        inner.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+        inner.spacing = 8
+        inner.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 12, right: 14)
         inner.translatesAutoresizingMaskIntoConstraints = false
-        confirmContainer.addSubview(inner)
+        confirmCard.addSubview(inner)
 
         NSLayoutConstraint.activate([
-            inner.leadingAnchor.constraint(equalTo: confirmContainer.leadingAnchor),
-            inner.trailingAnchor.constraint(equalTo: confirmContainer.trailingAnchor),
-            inner.topAnchor.constraint(equalTo: confirmContainer.topAnchor),
-            inner.bottomAnchor.constraint(equalTo: confirmContainer.bottomAnchor)
+            inner.leadingAnchor.constraint(equalTo: confirmCard.leadingAnchor),
+            inner.trailingAnchor.constraint(equalTo: confirmCard.trailingAnchor),
+            inner.topAnchor.constraint(equalTo: confirmCard.topAnchor),
+            inner.bottomAnchor.constraint(equalTo: confirmCard.bottomAnchor)
         ])
     }
 
     private func buildDrawer() {
-        drawerContainer.orientation = .vertical
-        drawerContainer.alignment = .leading
-        drawerContainer.spacing = 8
-        drawerContainer.isHidden = true
-        drawerContainer.translatesAutoresizingMaskIntoConstraints = false
+        drawerStack.orientation = .vertical
+        drawerStack.alignment = .leading
+        drawerStack.spacing = 12
+        drawerStack.isHidden = true
+        drawerStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let divider = NSBox()
-        divider.boxType = .separator
-        drawerContainer.addArrangedSubview(divider)
-        divider.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
+        let topRule = HairlineView()
+        drawerStack.addArrangedSubview(topRule)
+        topRule.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
 
-        let speedLabel = NSTextField(labelWithString: "Action speed")
-        speedLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        speedLabel.textColor = .secondaryLabelColor
-        speedControl.controlSize = .small
-        speedControl.target = self
-        speedControl.action = #selector(speedChanged)
+        // Mode & Policy row
+        spawnModeControl.controlSize = .regular
+        spawnModeControl.segmentStyle = .rounded
+        spawnModeControl.target = self
+        spawnModeControl.action = #selector(spawnModeChanged)
 
-        let voiceLabel = NSTextField(labelWithString: "Voice")
-        voiceLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        voiceLabel.textColor = .secondaryLabelColor
-        voiceControl.controlSize = .small
-        voiceControl.target = self
-        voiceControl.action = #selector(voiceModeChanged)
+        stepCountLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        stepCountLabel.textColor = DivePalette.secondaryText
+        stepCountStepper.controlSize = .small
+        stepCountStepper.minValue = 1
+        stepCountStepper.maxValue = 50
+        stepCountStepper.increment = 1
+        stepCountStepper.integerValue = 6
+        stepCountStepper.valueWraps = false
+        stepCountStepper.target = self
+        stepCountStepper.action = #selector(stepCapChanged)
 
-        let spacer1 = NSView()
-        let controlsRow = NSStackView(views: [speedLabel, speedControl, spacer1, voiceLabel, voiceControl])
-        controlsRow.orientation = .horizontal
-        controlsRow.alignment = .centerY
-        controlsRow.spacing = 6
-        drawerContainer.addArrangedSubview(controlsRow)
-        controlsRow.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
+        stepCapRow.setViews([stepCountLabel, stepCountStepper], in: .leading)
+        stepCapRow.orientation = .horizontal
+        stepCapRow.alignment = .centerY
+        stepCapRow.spacing = 4
+        stepCapRow.isHidden = true
 
-        let ttsLabel = NSTextField(labelWithString: "Output")
-        ttsLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        ttsLabel.textColor = .secondaryLabelColor
+        configurePolicyPopup(drawerPolicyPopup, action: #selector(drawerPolicyChanged))
+        drawerPolicyPopup.widthAnchor.constraint(equalToConstant: 136).isActive = true
 
-        ttsVoicePopup.controlSize = .small
-        ttsVoicePopup.font = NSFont.systemFont(ofSize: 11.5)
+        let modeSpacer = NSView()
+        let policyRow = NSStackView(views: [spawnModeControl, stepCapRow, modeSpacer, drawerPolicyPopup])
+        policyRow.orientation = .horizontal
+        policyRow.alignment = .centerY
+        policyRow.spacing = 10
+        drawerStack.addArrangedSubview(policyRow)
+        policyRow.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        // Contextual scope row (flat fill, no border+fill stack)
+        scopeTitleLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        scopeTitleLabel.textColor = DivePalette.secondaryText
+        scopeTitleLabel.widthAnchor.constraint(equalToConstant: 108).isActive = true
+
+        scopeFieldContainer.wantsLayer = true
+        scopeFieldContainer.layer?.cornerRadius = 7
+        scopeFieldContainer.layer?.backgroundColor = DivePalette.subtleFill.cgColor
+        scopeFieldContainer.translatesAutoresizingMaskIntoConstraints = false
+        scopeFieldContainer.heightAnchor.constraint(equalToConstant: 28).isActive = true
+
+        scopeField.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        scopeField.delegate = self
+        scopeField.target = self
+        scopeField.action = #selector(scopeEdited)
+        scopeField.translatesAutoresizingMaskIntoConstraints = false
+        scopeFieldContainer.addSubview(scopeField)
+        NSLayoutConstraint.activate([
+            scopeField.leadingAnchor.constraint(equalTo: scopeFieldContainer.leadingAnchor, constant: 10),
+            scopeField.trailingAnchor.constraint(equalTo: scopeFieldContainer.trailingAnchor, constant: -10),
+            scopeField.centerYAnchor.constraint(equalTo: scopeFieldContainer.centerYAnchor)
+        ])
+
+        scopeRow.setViews([scopeTitleLabel, scopeFieldContainer], in: .leading)
+        scopeRow.orientation = .horizontal
+        scopeRow.alignment = .centerY
+        scopeRow.spacing = 8
+        drawerStack.addArrangedSubview(scopeRow)
+        scopeRow.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        policySummaryLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        policySummaryLabel.textColor = DivePalette.secondaryText
+        policySummaryLabel.preferredMaxLayoutWidth = innerWidth
+        drawerStack.addArrangedSubview(policySummaryLabel)
+
+        let taskRule = HairlineView()
+        drawerStack.addArrangedSubview(taskRule)
+        taskRule.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        // Active & recent tasks section
+        tasksSection.orientation = .vertical
+        tasksSection.alignment = .leading
+        tasksSection.spacing = 6
+
+        let tasksHeader = NSTextField(labelWithString: "Tasks")
+        tasksHeader.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        tasksHeader.textColor = DivePalette.primaryText
+
+        emptyTasksLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        emptyTasksLabel.textColor = DivePalette.mutedText
+
+        tasksListStack.orientation = .vertical
+        tasksListStack.alignment = .leading
+        tasksListStack.spacing = 0
+
+        tasksSection.addArrangedSubview(tasksHeader)
+        tasksSection.addArrangedSubview(emptyTasksLabel)
+        tasksSection.addArrangedSubview(tasksListStack)
+        drawerStack.addArrangedSubview(tasksSection)
+        tasksSection.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        let extrasRule = HairlineView()
+        drawerStack.addArrangedSubview(extrasRule)
+        extrasRule.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        // Optional disclosure row: Voice & audio + Permissions (both collapsed by default)
+        voiceToggleButton.isBordered = false
+        voiceToggleButton.target = self
+        voiceToggleButton.action = #selector(toggleVoiceDrawer)
+        updateDisclosureButton(voiceToggleButton, title: "Voice and audio", expanded: false)
+
+        permToggleButton.isBordered = false
+        permToggleButton.target = self
+        permToggleButton.action = #selector(togglePermDrawer)
+        updateDisclosureButton(permToggleButton, title: "Permissions", expanded: false)
+
+        let discSpacer = NSView()
+        let discRow = NSStackView(views: [voiceToggleButton, permToggleButton, discSpacer])
+        discRow.orientation = .horizontal
+        discRow.alignment = .centerY
+        discRow.spacing = 18
+        drawerStack.addArrangedSubview(discRow)
+        discRow.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        buildVoiceDrawer()
+        drawerStack.addArrangedSubview(voiceDrawer)
+        voiceDrawer.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        buildPermDrawer()
+        drawerStack.addArrangedSubview(permDrawer)
+        permDrawer.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        hintLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        hintLabel.textColor = DivePalette.mutedText
+        drawerStack.addArrangedSubview(hintLabel)
+    }
+
+    private func buildVoiceDrawer() {
+        voiceDrawer.orientation = .vertical
+        voiceDrawer.alignment = .leading
+        voiceDrawer.spacing = 10
+        voiceDrawer.isHidden = true
+
+        let inLabel = NSTextField(labelWithString: "Input")
+        inLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        inLabel.textColor = DivePalette.secondaryText
+        inLabel.widthAnchor.constraint(equalToConstant: 52).isActive = true
+
+        voiceModeControl.controlSize = .regular
+        voiceModeControl.target = self
+        voiceModeControl.action = #selector(voiceModeChanged)
+
+        pttButton.bezelStyle = .regularSquare
+        pttButton.isBordered = false
+        pttButton.wantsLayer = true
+        pttButton.layer?.cornerRadius = 6
+        pttButton.layer?.backgroundColor = DivePalette.subtleFill.cgColor
+        pttButton.target = self
+        pttButton.action = #selector(pttToggled)
+        pttButton.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        pttButton.widthAnchor.constraint(equalToConstant: 82).isActive = true
+
+        micMuteButton.isBordered = false
+        micMuteButton.imagePosition = .imageOnly
+        micMuteButton.target = self
+        micMuteButton.action = #selector(muteToggled)
+        micMuteButton.widthAnchor.constraint(equalToConstant: 26).isActive = true
+
+        let inSpacer = NSView()
+        let inRow = NSStackView(views: [inLabel, voiceModeControl, pttButton, inSpacer, micMuteButton])
+        inRow.orientation = .horizontal
+        inRow.alignment = .centerY
+        inRow.spacing = 8
+        inRow.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+
+        transcriptLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
+        transcriptLabel.preferredMaxLayoutWidth = innerWidth
+
+        micWarningLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        micWarningLabel.textColor = DivePalette.amberText
+        micWarningLabel.preferredMaxLayoutWidth = innerWidth
+        micWarningLabel.isHidden = true
+
+        let outLabel = NSTextField(labelWithString: "Output")
+        outLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        outLabel.textColor = DivePalette.secondaryText
+        outLabel.widthAnchor.constraint(equalToConstant: 52).isActive = true
+
+        ttsVoicePopup.controlSize = .regular
+        ttsVoicePopup.font = NSFont.systemFont(ofSize: 12.5)
         ttsVoicePopup.target = self
         ttsVoicePopup.action = #selector(ttsVoiceChanged)
-        ttsVoicePopup.widthAnchor.constraint(equalToConstant: 122).isActive = true
+        ttsVoicePopup.widthAnchor.constraint(equalToConstant: 140).isActive = true
+
+        ttsRateLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        ttsRateLabel.textColor = DivePalette.primaryText
+        ttsRateLabel.alignment = .right
+        ttsRateLabel.widthAnchor.constraint(equalToConstant: 42).isActive = true
 
         ttsRateStepper.controlSize = .small
         ttsRateStepper.minValue = Double(PCMDecoder.minRate)
@@ -551,195 +867,261 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
         ttsRateStepper.target = self
         ttsRateStepper.action = #selector(ttsRateChanged)
 
-        ttsRateLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        ttsRateLabel.textColor = .labelColor
-        ttsRateLabel.alignment = .right
-        ttsRateLabel.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        ttsStopButton.isBordered = false
+        ttsStopButton.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "Stop speaking")
+        ttsStopButton.imagePosition = .imageOnly
+        ttsStopButton.contentTintColor = DivePalette.amberIcon
+        ttsStopButton.target = self
+        ttsStopButton.action = #selector(ttsStopClicked)
+        ttsStopButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        ttsStopButton.isHidden = true
 
         ttsMuteButton.isBordered = false
         ttsMuteButton.imagePosition = .imageOnly
         ttsMuteButton.target = self
         ttsMuteButton.action = #selector(ttsMuteToggled)
-        ttsMuteButton.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        ttsMuteButton.widthAnchor.constraint(equalToConstant: 26).isActive = true
 
-        ttsStopButton.isBordered = false
-        ttsStopButton.image = NSImage(systemSymbolName: "stop.circle.fill", accessibilityDescription: "Stop speaking")
-        ttsStopButton.imagePosition = .imageOnly
-        ttsStopButton.contentTintColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
-        ttsStopButton.target = self
-        ttsStopButton.action = #selector(ttsStopClicked)
-        ttsStopButton.widthAnchor.constraint(equalToConstant: 22).isActive = true
-        ttsStopButton.isHidden = true
+        let outSpacer = NSView()
+        let outRow = NSStackView(views: [outLabel, ttsVoicePopup, ttsRateLabel, ttsRateStepper, outSpacer, ttsStopButton, ttsMuteButton])
+        outRow.orientation = .horizontal
+        outRow.alignment = .centerY
+        outRow.spacing = 8
+        outRow.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
 
-        let ttsSpacer = NSView()
-        let ttsRow = NSStackView(views: [ttsLabel, ttsVoicePopup, ttsRateLabel, ttsRateStepper, ttsSpacer, ttsStopButton, ttsMuteButton])
-        ttsRow.orientation = .horizontal
-        ttsRow.alignment = .centerY
-        ttsRow.spacing = 6
-        drawerContainer.addArrangedSubview(ttsRow)
-        ttsRow.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
-
-        micWarningPill.wantsLayer = true
-        micWarningPill.layer?.cornerRadius = 8
-        micWarningPill.layer?.backgroundColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.16).cgColor
-        micWarningPill.layer?.borderWidth = 1
-        micWarningPill.layer?.borderColor = NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 0.60).cgColor
-        micWarningPill.isHidden = true
-        micWarningPill.translatesAutoresizingMaskIntoConstraints = false
-
-        let micWarnIcon = NSImageView()
-        micWarnIcon.image = NSImage(systemSymbolName: "mic.badge.xmark", accessibilityDescription: "Silent microphone")
-        micWarnIcon.contentTintColor = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.16, alpha: 1.0)
-        micWarnIcon.widthAnchor.constraint(equalToConstant: 14).isActive = true
-        micWarnIcon.heightAnchor.constraint(equalToConstant: 14).isActive = true
-
-        micWarningLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        micWarningLabel.textColor = NSColor(calibratedRed: 0.98, green: 0.85, blue: 0.52, alpha: 1.0)
-
-        let micWarnStack = NSStackView(views: [micWarnIcon, micWarningLabel])
-        micWarnStack.orientation = .horizontal
-        micWarnStack.alignment = .centerY
-        micWarnStack.spacing = 6
-        micWarnStack.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
-        micWarnStack.translatesAutoresizingMaskIntoConstraints = false
-        micWarningPill.addSubview(micWarnStack)
-        NSLayoutConstraint.activate([
-            micWarnStack.leadingAnchor.constraint(equalTo: micWarningPill.leadingAnchor),
-            micWarnStack.trailingAnchor.constraint(equalTo: micWarningPill.trailingAnchor),
-            micWarnStack.topAnchor.constraint(equalTo: micWarningPill.topAnchor),
-            micWarnStack.bottomAnchor.constraint(equalTo: micWarningPill.bottomAnchor)
-        ])
-        drawerContainer.addArrangedSubview(micWarningPill)
-        micWarningPill.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
-
-        connLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        connLabel.textColor = .tertiaryLabelColor
-        drawerContainer.addArrangedSubview(connLabel)
-
-        transcriptLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .regular)
-        transcriptLabel.maximumNumberOfLines = 3
-        transcriptLabel.preferredMaxLayoutWidth = hudWidth - 24
-        drawerContainer.addArrangedSubview(transcriptLabel)
-
-        agentLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        agentLabel.textColor = NSColor.systemCyan
-        agentLabel.maximumNumberOfLines = 2
-        agentLabel.preferredMaxLayoutWidth = hudWidth - 24
-        agentLabel.isHidden = true
-        drawerContainer.addArrangedSubview(agentLabel)
-
-        draftField.placeholderString = "Send instruction or fast command (Cmd+D)"
-        draftField.font = NSFont.systemFont(ofSize: 12.5)
-        draftField.bezelStyle = .roundedBezel
-        draftField.focusRingType = .default
-        draftField.delegate = self
-        draftField.target = self
-        draftField.action = #selector(submitDraft)
-
-        sendButton.bezelStyle = .rounded
-        sendButton.controlSize = .small
-        sendButton.target = self
-        sendButton.action = #selector(submitDraft)
-
-        let inputRow = NSStackView(views: [draftField, sendButton])
-        inputRow.orientation = .horizontal
-        inputRow.alignment = .centerY
-        inputRow.spacing = 6
-        drawerContainer.addArrangedSubview(inputRow)
-        inputRow.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
-
-        configurePermissionButton(permScreenButton, action: #selector(openScreenPerm))
-        configurePermissionButton(permAccessButton, action: #selector(openAccessPerm))
-        configurePermissionButton(permMicButton, action: #selector(openMicPerm))
-
-        auditToggleButton.bezelStyle = .inline
-        auditToggleButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        updateAuditToggleTitle(visible: false)
-        auditToggleButton.target = self
-        auditToggleButton.action = #selector(toggleAudit)
-
-        let permSpacer = NSView()
-        let permRow = NSStackView(views: [permScreenButton, permAccessButton, permMicButton, permSpacer, auditToggleButton])
-        permRow.orientation = .horizontal
-        permRow.alignment = .centerY
-        permRow.spacing = 6
-        drawerContainer.addArrangedSubview(permRow)
-        permRow.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
-
-        auditTextView.isEditable = false
-        auditTextView.isSelectable = true
-        auditTextView.drawsBackground = false
-        auditTextView.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
-        auditTextView.textColor = .secondaryLabelColor
-        auditTextView.textContainerInset = NSSize(width: 6, height: 6)
-
-        auditScroll.hasVerticalScroller = true
-        auditScroll.drawsBackground = true
-        auditScroll.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 0.45)
-        auditScroll.borderType = .bezelBorder
-        auditScroll.documentView = auditTextView
-        auditScroll.isHidden = true
-        auditScroll.translatesAutoresizingMaskIntoConstraints = false
-        auditScroll.heightAnchor.constraint(equalToConstant: 86).isActive = true
-        drawerContainer.addArrangedSubview(auditScroll)
-        auditScroll.widthAnchor.constraint(equalToConstant: hudWidth - 24).isActive = true
-
-        let shortcutHint = NSTextField(labelWithString: "Ctrl+Space session  |  Cmd+D text  |  Esc x2 abort")
-        shortcutHint.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-        shortcutHint.textColor = .tertiaryLabelColor
-        drawerContainer.addArrangedSubview(shortcutHint)
+        voiceDrawer.addArrangedSubview(inRow)
+        voiceDrawer.addArrangedSubview(transcriptLabel)
+        voiceDrawer.addArrangedSubview(micWarningLabel)
+        voiceDrawer.addArrangedSubview(outRow)
     }
 
-    private func configurePermissionButton(_ btn: NSButton, action: Selector) {
-        btn.bezelStyle = .inline
-        btn.controlSize = .small
-        btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private func buildPermDrawer() {
+        permDrawer.orientation = .horizontal
+        permDrawer.alignment = .centerY
+        permDrawer.spacing = 12
+        permDrawer.isHidden = true
+
+        configurePermButton(permScreenButton, action: #selector(openScreenPerm))
+        configurePermButton(permAccessButton, action: #selector(openAccessPerm))
+        configurePermButton(permMicButton, action: #selector(openMicPerm))
+
+        permDrawer.addArrangedSubview(permScreenButton)
+        permDrawer.addArrangedSubview(permAccessButton)
+        permDrawer.addArrangedSubview(permMicButton)
+    }
+
+    private func rebuildTasksList(_ tasks: [TaskSummary]) {
+        for view in tasksListStack.arrangedSubviews {
+            tasksListStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        emptyTasksLabel.isHidden = !tasks.isEmpty
+        tasksListStack.isHidden = tasks.isEmpty
+
+        let visible = Array(tasks.prefix(4))
+        for (idx, task) in visible.enumerated() {
+            if idx > 0 {
+                let sep = HairlineView()
+                tasksListStack.addArrangedSubview(sep)
+                sep.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+            }
+            let row = makeTaskRow(task)
+            tasksListStack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalToConstant: innerWidth).isActive = true
+        }
+    }
+
+    private func makeTaskRow(_ task: TaskSummary) -> NSStackView {
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 3.5
+        dot.layer?.backgroundColor = taskDotColor(task.status).cgColor
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7)
+        ])
+
+        let title = NSTextField(labelWithString: task.goal)
+        title.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        title.textColor = DivePalette.primaryText
+        title.lineBreakMode = .byTruncatingTail
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        title.setContentHuggingPriority(.init(1), for: .horizontal)
+
+        let policyTag = NSTextField(labelWithString: task.policy.shortLabel)
+        policyTag.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        policyTag.textColor = DivePalette.secondaryText
+        policyTag.alignment = .right
+        policyTag.setContentHuggingPriority(.required, for: .horizontal)
+        policyTag.setContentCompressionResistancePriority(.required, for: .horizontal)
+        policyTag.translatesAutoresizingMaskIntoConstraints = false
+        policyTag.widthAnchor.constraint(equalToConstant: 78).isActive = true
+
+        let stepText = task.isActive && task.maxSteps > 1 ? "\(task.step)/\(task.maxSteps)" : ""
+        let stepTag = NSTextField(labelWithString: stepText)
+        stepTag.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        stepTag.textColor = DivePalette.secondaryText
+        stepTag.alignment = .right
+        stepTag.setContentHuggingPriority(.required, for: .horizontal)
+        stepTag.setContentCompressionResistancePriority(.required, for: .horizontal)
+        stepTag.translatesAutoresizingMaskIntoConstraints = false
+        stepTag.widthAnchor.constraint(equalToConstant: 32).isActive = true
+
+        var views: [NSView] = [dot, title, policyTag, stepTag]
+        if task.isActive {
+            let pauseTitle = task.status == "paused" ? "Resume" : "Pause"
+            let pauseAction = task.status == "paused" ? "resume" : "pause"
+            let pauseBtn = makeRowLinkButton(pauseTitle, taskId: task.id, actionName: pauseAction)
+            pauseBtn.alignment = .right
+            pauseBtn.translatesAutoresizingMaskIntoConstraints = false
+            pauseBtn.widthAnchor.constraint(equalToConstant: 52).isActive = true
+
+            let steerBtn = makeRowLinkButton("Steer", taskId: task.id, actionName: "steer")
+            steerBtn.alignment = .right
+            steerBtn.translatesAutoresizingMaskIntoConstraints = false
+            steerBtn.widthAnchor.constraint(equalToConstant: 36).isActive = true
+
+            let stopBtn = makeRowLinkButton("Stop", taskId: task.id, actionName: "cancel", color: NSColor(calibratedRed: 0.96, green: 0.45, blue: 0.45, alpha: 1.0))
+            stopBtn.alignment = .right
+            stopBtn.translatesAutoresizingMaskIntoConstraints = false
+            stopBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+
+            views.append(pauseBtn)
+            views.append(steerBtn)
+            views.append(stopBtn)
+        } else {
+            let doneTag = NSTextField(labelWithString: task.status.capitalized)
+            doneTag.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+            doneTag.textColor = DivePalette.mutedText
+            doneTag.alignment = .right
+            doneTag.setContentHuggingPriority(.required, for: .horizontal)
+            doneTag.setContentCompressionResistancePriority(.required, for: .horizontal)
+            doneTag.translatesAutoresizingMaskIntoConstraints = false
+            doneTag.widthAnchor.constraint(equalToConstant: 134).isActive = true
+            views.append(doneTag)
+        }
+
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill
+        row.spacing = 8
+        row.edgeInsets = NSEdgeInsets(top: 7, left: 0, bottom: 7, right: 0)
+        return row
+    }
+
+    private func makeRowLinkButton(_ title: String, taskId: String, actionName: String, color: NSColor = DivePalette.secondaryText) -> NSButton {
+        let btn = NSButton(title: title, target: self, action: #selector(taskRowAction(_:)))
+        btn.isBordered = false
+        btn.identifier = NSUserInterfaceItemIdentifier("\(actionName)|\(taskId)")
+        btn.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: color
+        ])
+        btn.setContentHuggingPriority(.required, for: .horizontal)
+        return btn
+    }
+
+    private func configurePolicyPopup(_ popup: NSPopUpButton, action: Selector) {
+        popup.removeAllItems()
+        for preset in SandboxPolicyPreset.allCases {
+            popup.addItem(withTitle: preset.shortLabel)
+            popup.lastItem?.representedObject = preset.rawValue
+        }
+        popup.controlSize = .regular
+        popup.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        popup.target = self
+        popup.action = action
+    }
+
+    private func syncPolicyPopups(preset: SandboxPolicyPreset) {
+        for popup in [quickPolicyPopup, drawerPolicyPopup] {
+            if let idx = SandboxPolicyPreset.allCases.firstIndex(of: preset) {
+                popup.selectItem(at: idx)
+            }
+        }
+    }
+
+    private func configurePermButton(_ btn: NSButton, action: Selector) {
+        btn.isBordered = false
         btn.imagePosition = .imageLeading
         btn.target = self
         btn.action = action
     }
 
-    private func updatePermissionPill(_ btn: NSButton, label: String, granted: Bool) {
-        let color = granted ? NSColor(calibratedRed: 0.20, green: 0.80, blue: 0.45, alpha: 1.0) : NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
-        let icon = granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
-        btn.image = NSImage(systemSymbolName: icon, accessibilityDescription: granted ? "\(label) granted" : "\(label) missing")
+    private func updatePermissionButton(_ btn: NSButton, label: String, granted: Bool) {
+        let color = granted ? DivePalette.okGreen : DivePalette.amberIcon
+        let sym = granted ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+        btn.image = NSImage(systemSymbolName: sym, accessibilityDescription: granted ? "\(label) granted" : "\(label) missing")
         btn.contentTintColor = color
         btn.attributedTitle = NSAttributedString(string: label, attributes: [
-            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
-            .foregroundColor: color
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: DivePalette.primaryText
         ])
     }
 
-    private func renderAuditEntries(_ entries: [AuditWireEntry]) {
-        guard !entries.isEmpty else {
-            auditTextView.string = "No recorded actions yet. Raw video and audio are never retained."
-            return
+    private func updateDisclosureButton(_ btn: NSButton, title: String, expanded: Bool) {
+        let sym = expanded ? "chevron.down" : "chevron.right"
+        let full = NSMutableAttributedString(string: "\(title) ", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
+            .foregroundColor: DivePalette.secondaryText
+        ])
+        if let img = NSImage(systemSymbolName: sym, accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold)) {
+            let attach = NSTextAttachment()
+            attach.image = img
+            full.append(NSAttributedString(attachment: attach))
         }
-        let lines = entries.prefix(40).map { entry -> String in
-            let route = entry.route ?? "-"
-            let latency = entry.latencyMs.map { String(format: "%.0fms", $0) } ?? "--"
-            let statusMark = (entry.ok == false) ? "ERR" : "OK "
-            return "\(statusMark) [\(route)] \(entry.eventType): \(entry.summary) (\(latency))"
-        }
-        auditTextView.string = lines.joined(separator: "\n")
+        btn.attributedTitle = full
+        btn.contentTintColor = DivePalette.secondaryText
     }
 
-    private func statusColor(_ status: DiveStatus) -> NSColor {
+    private func statusColor(_ status: DiveStatus, preset: SandboxPolicyPreset) -> NSColor {
         switch status {
-        case .idle: .systemGray
-        case .listening: .systemBlue
-        case .thinking: .systemIndigo
-        case .acting: .systemGreen
-        case .speaking: NSColor(calibratedRed: 0.16, green: 0.80, blue: 0.68, alpha: 1.0)
-        case .confirming: NSColor(calibratedRed: 0.96, green: 0.62, blue: 0.04, alpha: 1.0)
-        case .paused: .systemYellow
-        case .blocked, .error: .systemRed
+        case .idle: DivePalette.mutedText
+        case .listening: NSColor(calibratedRed: 0.38, green: 0.65, blue: 0.98, alpha: 1.0)
+        case .thinking: NSColor(calibratedRed: 0.48, green: 0.54, blue: 0.96, alpha: 1.0)
+        case .acting: preset == .guideOnly ? DivePalette.cyan : DivePalette.accentBlue
+        case .speaking: DivePalette.mint
+        case .confirming: DivePalette.amberIcon
+        case .paused: NSColor(calibratedRed: 0.92, green: 0.70, blue: 0.03, alpha: 1.0)
+        case .blocked, .error: NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0)
         }
+    }
+
+    private func taskDotColor(_ rawStatus: String) -> NSColor {
+        switch rawStatus {
+        case "running": DivePalette.accentBlue
+        case "paused": NSColor(calibratedRed: 0.92, green: 0.70, blue: 0.03, alpha: 1.0)
+        case "confirming": DivePalette.amberIcon
+        case "completed": DivePalette.okGreen
+        case "blocked", "failed": NSColor(calibratedRed: 0.94, green: 0.27, blue: 0.27, alpha: 1.0)
+        default: DivePalette.mutedText
+        }
+    }
+
+    private func collectPolicyFromUI(presetOverride: SandboxPolicyPreset? = nil) -> PolicyConfigPayload {
+        var next = currentState.policy
+        if let p = presetOverride {
+            next.preset = p
+        }
+        let tokens = scopeField.stringValue
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if next.preset == .stayOnSite {
+            next.allowedDomains = tokens
+        } else if next.preset == .appScoped {
+            next.allowedApps = tokens
+        }
+        next.maxSteps = max(1, min(50, stepCountStepper.integerValue))
+        return next
     }
 
     private func resizeToFit(preserveTopEdge: Bool) {
         rootStack.layoutSubtreeIfNeeded()
-        let targetHeight = max(50, rootStack.fittingSize.height)
+        let targetHeight = max(52, rootStack.fittingSize.height)
         var frame = panel.frame
         if preserveTopEdge {
             let topY = frame.maxY
@@ -754,30 +1136,93 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
     private func positionTopCenter() {
         guard let screen = NSScreen.main else { return }
         let vis = screen.visibleFrame
-        let x = vis.midX - hudWidth / 2
-        let y = vis.maxY - panel.frame.height - 14
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        panel.setFrameOrigin(NSPoint(x: vis.midX - hudWidth / 2, y: vis.maxY - panel.frame.height - 16))
     }
 
-    @objc private func modeChanged() {
-        delegate?.hudDidSelectMode(modeControl.selectedSegment == 0 ? .guide : .act)
+    // MARK: - Actions
+
+    @objc private func primaryClicked() {
+        let text = promptField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty && currentState.hasActiveRun && currentState.steeringTaskId == nil {
+            delegate?.hudDidClickStop()
+            return
+        }
+        guard !text.isEmpty else { return }
+        let policy = collectPolicyFromUI()
+        let steerId = currentState.steeringTaskId
+        promptField.stringValue = ""
+        delegate?.hudDidSubmitPrompt(text, spawnMode: currentState.spawnMode, policy: policy, steeringTaskId: steerId)
+    }
+
+    @objc private func expandToggled() {
+        setExpanded(!isExpanded)
+    }
+
+    @objc private func quickPolicyChanged() {
+        guard let raw = quickPolicyPopup.selectedItem?.representedObject as? String,
+              let preset = SandboxPolicyPreset(rawValue: raw) else { return }
+        let updated = collectPolicyFromUI(presetOverride: preset)
+        delegate?.hudDidUpdatePolicy(updated)
+    }
+
+    @objc private func drawerPolicyChanged() {
+        guard let raw = drawerPolicyPopup.selectedItem?.representedObject as? String,
+              let preset = SandboxPolicyPreset(rawValue: raw) else { return }
+        let updated = collectPolicyFromUI(presetOverride: preset)
+        delegate?.hudDidUpdatePolicy(updated)
+    }
+
+    @objc private func spawnModeChanged() {
+        let next: TaskSpawnMode = spawnModeControl.selectedSegment == 0 ? .oneTurn : .longRunning
+        delegate?.hudDidSelectSpawnMode(next)
+    }
+
+    @objc private func stepCapChanged() {
+        let updated = collectPolicyFromUI()
+        stepCountLabel.stringValue = "Max \(updated.maxSteps) steps"
+        delegate?.hudDidUpdatePolicy(updated)
+    }
+
+    @objc private func scopeEdited() {
+        delegate?.hudDidUpdatePolicy(collectPolicyFromUI())
+    }
+
+    @objc private func taskRowAction(_ sender: NSButton) {
+        guard let idStr = sender.identifier?.rawValue else { return }
+        let parts = idStr.split(separator: "|", maxSplits: 1)
+        guard parts.count == 2 else { return }
+        let action = String(parts[0])
+        let taskId = String(parts[1])
+        if action == "steer" {
+            delegate?.hudDidBeginSteer(taskId: taskId)
+            focusDraftField()
+        } else {
+            delegate?.hudDidTaskAction(taskId: taskId, action: action)
+        }
+    }
+
+    @objc private func cancelSteerClicked() {
+        delegate?.hudDidCancelSteer()
+    }
+
+    @objc private func toggleVoiceDrawer() {
+        setVoiceDrawerOpen(!voiceDrawerOpen)
+    }
+
+    @objc private func togglePermDrawer() {
+        setPermissionsDrawerOpen(!permDrawerOpen)
     }
 
     @objc private func voiceModeChanged() {
-        delegate?.hudDidSelectVoiceMode(voiceControl.selectedSegment == 0 ? .ptt : .vad)
-    }
-
-    @objc private func speedChanged() {
-        let speed: ActionSpeed = switch speedControl.selectedSegment {
-        case 0: .deliberate
-        case 2: .fast
-        default: .balanced
-        }
-        delegate?.hudDidSelectActionSpeed(speed)
+        delegate?.hudDidSelectVoiceMode(voiceModeControl.selectedSegment == 0 ? .ptt : .vad)
     }
 
     @objc private func pttToggled() {
         delegate?.hudDidSetPTTActive(!currentState.pttActive)
+    }
+
+    @objc private func muteToggled() {
+        delegate?.hudDidToggleMute()
     }
 
     @objc private func ttsVoiceChanged() {
@@ -799,36 +1244,17 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
         delegate?.hudDidClickTTSStop()
     }
 
-    @objc private func muteToggled() {
-        delegate?.hudDidToggleMute()
-    }
-
-    @objc private func stopClicked() {
-        delegate?.hudDidClickStop()
-    }
-
-    @objc private func expandToggled() {
-        setExpanded(!isExpanded)
-    }
-
-    @objc private func submitDraft() {
-        let text = draftField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        draftField.stringValue = ""
-        delegate?.hudDidSubmitText(text)
-    }
-
-    @objc private func confirmRejectClicked() {
+    @objc private func confirmDenyClicked() {
         guard let id = currentConfirmId else { return }
         delegate?.hudDidRespondConfirm(confirmId: id, decision: "reject")
     }
 
-    @objc private func confirmRejectStopClicked() {
+    @objc private func confirmStopClicked() {
         guard let id = currentConfirmId else { return }
         delegate?.hudDidRespondConfirm(confirmId: id, decision: "reject_and_stop")
     }
 
-    @objc private func confirmApproveClicked() {
+    @objc private func confirmAllowClicked() {
         guard let id = currentConfirmId else { return }
         delegate?.hudDidRespondConfirm(confirmId: id, decision: "approve")
     }
@@ -836,8 +1262,4 @@ public final class DiveHUD: NSObject, NSTextFieldDelegate {
     @objc private func openScreenPerm() { delegate?.hudDidClickPermission(.screenRecording) }
     @objc private func openAccessPerm() { delegate?.hudDidClickPermission(.accessibility) }
     @objc private func openMicPerm() { delegate?.hudDidClickPermission(.microphone) }
-
-    @objc private func toggleAudit() {
-        setShowAudit(!showAudit)
-    }
 }

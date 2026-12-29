@@ -3,7 +3,7 @@
 Local macOS Apple Silicon real-time desktop co-pilot inspired by OpenAI Skydive. The Phase 3 runtime uses **zero Python** on the hot path:
 
 - **`desktop/` (`NOCA Dive.app`)** — Native Swift 6.3.3 (`-O -whole-module-optimization`): ScreenCaptureKit `IOSurface` BGRA8 capture excluding its own windows, dirty-rect tracker, POSIX SHM double-buffered frame publisher, click-through overlay (`ink` primitives), `CGEvent` actuation with Guide-mode lock, `>6 px` mouse/keypress takeover abort, double-`Esc` stop, `AVAudioEngine` raw `s16le` PCM ring playback (`0.75–1.75x`), and floating HUD.
-- **`bridge-rs/` (`noca-dive-core`)** — Pure zero-dependency Rust `1.99.0` (`832 KB`, `lto="fat"`, `target-cpu=native`): `NDB2` binary socket + POSIX SHM (`NDFR`/`NDPC`), compat NDJSON socket + read-only `127.0.0.1:18220` HTTP `/health` & `/status`, zero-alloc fast-path router (`42 ns` p50), zero-alloc two-tier synchronous Safety Gate (`2.0 µs` p50), speculative voice-to-vision prefix warming, NOCA-1.2-E2B `capture_px` contract + loop detection, and dedicated background `libsqlite3` WAL ledger (`0600`, zero raw media).
+- `bridge-rs/` (`noca-dive-core`, pure zero-dependency Rust `1.99.0`, `lto="fat"`, `target-cpu=native`): exposes `libnoca_dive_core` (`bridge-rs/src/lib.rs`) shared directly with `sim/`, serves `NDB2` binary socket + POSIX SHM (`NDFR`/`NDPC`), compat NDJSON socket + read-only `127.0.0.1:18220` HTTP `/health` and `/status`, fast-path router (`42 ns` p50), fail-closed sandbox policy engine (5 presets), task spawner (`task.*` / `policy.*` IPC plus CLI subcommands), two-tier synchronous Safety Gate (`2.0 us` p50), speculative voice-to-vision prefix warming, NOCA-1.2-E2B `capture_px` contract with loop detection, and dedicated background `libsqlite3` WAL ledger (`0600`, zero raw media).
 - **`asr/` (`noca-tinyasr`)** — Standalone GPL-3.0-or-later Rust subprocess (`1.2M`, NEON `dot`, `107.5x RT`): Silero VAD, Push-to-Talk default, `--bias-terms`/`set_bias`, 2 s `mic_silent` diagnostic, eager speculative partials (`40 ms`), and `NDB2`/`NDPC` zero-copy IPC.
 - **`tts-native/` (`noca-neutts-native`)** — Standalone pure C11 + Accelerate engine (`156 KB`, zero deps): mmap GGUF v3 + `MTV1`, `Q8_0` `vdotq_s32` pair kernel, overlapped `minidec`, instant PCM phrase cache (`0.085 ms` SHM hit), `NDB2` + `NDPC` ring, and `munmap` unload. Legacy Node WASM fallback stays in `tts/`.
 - **`gemma4-mac-infer`** (`perf/noca-dive-fast@6ef85e9`) — Pure C11 + Metal 4 engine serving unmodified `NOCA-1.2-E2B-UD-Q4_K_XL` + `mmproj-F16` + `assistant-Q8_0` (`--spec assistant --spec-block-len 6 --mem-budget-gb 0 --kv-type int8 --max-seq-len 0 --unix-sock`), with fixed SWA spec rollback, multimodal prefix KV cache, GPU bicubic resize + dirty-rect ViT patch cache, and `raw://latest` zero-base64 frame chat.
@@ -36,6 +36,27 @@ make run
 make status
 make stop
 ```
+
+## Task spawner CLI and sandbox presets
+
+With `noca-dive-core` running, drive one-turn or long-running tasks directly from a shell (`--socket` overrides `$NOCA_DIVE_SOCKET`):
+
+```bash
+noca-dive-core run "Highlight the Export PDF button" --policy guide_only
+noca-dive-core task "Export Q4 table as PDF" --policy stay_on_site --allow-domain app.example.com --max-steps 12
+noca-dive-core tasks
+noca-dive-core pause tsk_0001
+noca-dive-core steer tsk_0001 "Select the Q4 tab first"
+noca-dive-core resume tsk_0001
+noca-dive-core stop tsk_0001
+```
+
+Presets enforced fail-closed in `bridge-rs/src/sandbox.rs`:
+- `guide_only`: blocks all clicks, typing, scrolling, and hotkeys (only `ink`, `zoom_screenshot`, `wait`, `terminate`).
+- `stay_on_site`: restricts active and target URLs to `allowed_domains` (rejects IP literals, userinfo `@`, backslashes, punycode/non-ASCII hosts, non-default ports, double percent-encoding, protocol-relative and query redirectors, navigation hotkeys, app switches, shell/delete, and missing `current_url`).
+- `app_scoped`: restricts actions to `allowed_apps` and blocks external URLs, Spotlight/app-switch hotkeys, and destructive targets.
+- `read_only_browser`: allows reading and scrolling while blocking typing, mutating keys (`Return`, `Enter`, `Backspace`, `Delete`), and mutating clicks (submit, save, delete, upload, download, checkout, send, sign out).
+- `allow_all`: allows general desktop use while keeping catastrophic blocks (`rm -rf /`, `curl | sh`), `blocked_domains`, and Tier-2 human confirmation active for sudo, deletion, comms, credentials, payments, and prompt-injection cues.
 
 Expected local model files:
 - Engine: `/Users/alvin/src/gemma4-mac-infer/build/gemma4-mac-infer` (`perf/noca-dive-fast`)

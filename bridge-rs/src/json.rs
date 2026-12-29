@@ -170,19 +170,30 @@ impl fmt::Display for JsonError {
 
 impl std::error::Error for JsonError {}
 
+#[derive(Clone, Copy)]
+enum DupMode<'a> {
+    AllowLast,
+    RejectAll,
+    IdenticalOnly(&'a [&'a str]),
+}
+
 pub fn parse(input: &str) -> Result<Json, JsonError> {
-    parse_opts(input, false)
+    parse_opts(input, DupMode::AllowLast)
 }
 
 pub fn parse_strict(input: &str) -> Result<Json, JsonError> {
-    parse_opts(input, true)
+    parse_opts(input, DupMode::RejectAll)
 }
 
-fn parse_opts(input: &str, strict_dup: bool) -> Result<Json, JsonError> {
+pub fn parse_strict_dedup_identical(input: &str, blocked_dup_keys: &[&str]) -> Result<Json, JsonError> {
+    parse_opts(input, DupMode::IdenticalOnly(blocked_dup_keys))
+}
+
+fn parse_opts(input: &str, dup_mode: DupMode<'_>) -> Result<Json, JsonError> {
     let mut p = Parser {
         bytes: input.as_bytes(),
         pos: 0,
-        strict_dup,
+        dup_mode,
     };
     p.skip_ws();
     let v = p.parse_val(0)?;
@@ -196,7 +207,7 @@ fn parse_opts(input: &str, strict_dup: bool) -> Result<Json, JsonError> {
 struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
-    strict_dup: bool,
+    dup_mode: DupMode<'a>,
 }
 
 impl<'a> Parser<'a> {
@@ -254,8 +265,13 @@ impl<'a> Parser<'a> {
                 return Err(JsonError(format!("expected string key at {}", self.pos)));
             }
             let key = self.parse_str()?;
-            if self.strict_dup && map.contains_key(&key) {
+            if matches!(self.dup_mode, DupMode::RejectAll) && map.contains_key(&key) {
                 return Err(JsonError(format!("duplicate JSON key: {key}")));
+            }
+            if let DupMode::IdenticalOnly(blocked) = self.dup_mode {
+                if map.contains_key(&key) && blocked.iter().any(|b| *b == key.as_str()) {
+                    return Err(JsonError(format!("duplicate security-critical JSON key: {key}")));
+                }
             }
             self.skip_ws();
             if self.peek() != Some(b':') {
@@ -263,6 +279,25 @@ impl<'a> Parser<'a> {
             }
             self.pos += 1;
             let val = self.parse_val(depth)?;
+            if let DupMode::IdenticalOnly(_) = self.dup_mode {
+                if let Some(prev) = map.get(&key) {
+                    if prev.to_json_string() != val.to_json_string() {
+                        return Err(JsonError(format!("conflicting duplicate JSON key: {key}")));
+                    }
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => {
+                            self.pos += 1;
+                            continue;
+                        }
+                        Some(b'}') => {
+                            self.pos += 1;
+                            return Ok(Json::Obj(map));
+                        }
+                        _ => return Err(JsonError(format!("expected ',' or '}}' at {}", self.pos))),
+                    }
+                }
+            }
             map.insert(key, val);
             self.skip_ws();
             match self.peek() {

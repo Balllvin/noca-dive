@@ -1,0 +1,17 @@
+[package]
+name = "noca-dive-sim"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "noca-dive-sim"
+path = "src/main.rs"
+
+[dependencies]
+noca-dive-core = { path = "../bridge-rs" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

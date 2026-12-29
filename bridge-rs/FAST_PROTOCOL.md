@@ -185,4 +185,14 @@ struct NdTakeoverAbort {
 
 ## 5. `gemma4-mac-infer --unix-sock` Raw Pixel Handoff
 
-`noca-dive-core` connects to `$NOCA_ENGINE_UNIX_SOCK` if configured (else falls back transparently to HTTP/SSE `http://127.0.0.1:18210`). When using the Unix socket, `@engine-perf` and `bridge-rs` exchange `NdFrameHeader` (`magic="NDB2"`) with `JSON_EVENT` metadata or raw `BGRA8`/`RGB8` + dirty rect — keeping `max_tokens` omitted, `enable_thinking=true`, `think_budget=-1`, `repeat_penalty=1.0`, and `coordinate_scale="pixels"`.
+`noca-dive-core` connects to `$NOCA_ENGINE_UNIX_SOCK` if configured (else falls back transparently to HTTP/SSE `http://127.0.0.1:18210`). When using the Unix socket, `@engine-perf` and `bridge-rs` exchange `NdFrameHeader` (`magic="NDB2"`) with `JSON_EVENT` metadata or raw `BGRA8`/`RGB8` + dirty rect, keeping `max_tokens` omitted, `enable_thinking=true`, `think_budget=-1`, `repeat_penalty=1.0`, and `coordinate_scale="pixels"`.
+
+## 6. Policy and Task Control Plane (v2 / Phase 4)
+
+`policy.{set,get,status}` and `task.{spawn,pause,resume,steer,cancel,status,list}` travel over `KIND_JSON_EVENT` (`0x0001`) on `bridge.bin.sock` and over NDJSON on `bridge.sock` using the v1 envelope fields defined in `bridge/PROTOCOL.md` section 6.
+
+`noca-dive-core` also exposes one-shot CLI task commands targeting `bridge.sock` (`$NOCA_DIVE_SOCKET`, override `--socket`):
+- `noca-dive-core run "<instruction>" [--policy PRESET] [--allow-domain D]... [--blocked-domain D]... [--allow-app A]... [--max-steps N]`
+- `noca-dive-core task "<goal>" [--policy PRESET] [--allow-domain D]... [--blocked-domain D]... [--allow-app A]... [--max-steps N]`
+- `noca-dive-core tasks`
+- `noca-dive-core stop <task_id>` / `pause <task_id>` / `resume <task_id>` / `steer <task_id> "<note>"`
