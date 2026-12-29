@@ -1,0 +1,39 @@
+# Build outputs
+asr/target/
+asr/upstream/
+desktop/.build/
+desktop/dist/
+**/__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Local runtime state and media (never commit raw audio, video, or DBs)
+*.sock
+*.pid
+*.log
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.db-wal
+*.db-shm
+*.wav
+*.aiff
+*.mp3
+*.m4a
+*.pcm
+
+# Model weights (stored externally under /Users/alvin/models/ or noca-1.1/train/runs/)
+*.gguf
+*.tzf
+*.onnx
+*.mtv
+*.tpar
+*.bin.gz
+
+# Node / OS / editor noise
+node_modules/
+.DS_Store
+.env
+.env.*

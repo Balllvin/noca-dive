@@ -1,0 +1,16 @@
+{
+  "name": "noca-neutts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone local NeuTTS Mini 1 TTS CLI and daemon for NOCA Dive (zero runtime dependencies).",
+  "bin": {
+    "noca-neutts": "./bin/noca-neutts.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
