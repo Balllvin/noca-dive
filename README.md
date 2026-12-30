@@ -1,6 +1,22 @@
 # NOCA Dive
 
-Local macOS Apple Silicon real-time desktop co-pilot inspired by OpenAI Skydive. The Phase 3 runtime uses **zero Python** on the hot path:
+Local macOS Apple Silicon real-time desktop co-pilot inspired by OpenAI Skydive, powered by [`balllvin/NOCA-1.2-E2B-GGUF`](https://huggingface.co/balllvin/NOCA-1.2-E2B-GGUF). Related gaming suite: [`Balllvin/noca-game`](https://github.com/Balllvin/noca-game) ([`balllvin/NOCA-Game-E2B`](https://huggingface.co/balllvin/NOCA-Game-E2B)).
+
+## UI & Overlay Showcase
+
+| Collapsed Command Bar | Task Spawner & Sandbox Drawer |
+| --- | --- |
+| ![Collapsed Bar](docs/assets/pill_collapsed.png) | ![Task Spawner](docs/assets/panel_spawner_sandbox.png) |
+
+| Running Tasks | Optional Voice & Audio Drawer |
+| --- | --- |
+| ![Running Tasks](docs/assets/panel_running_task.png) | ![Voice Drawer](docs/assets/panel_voice_drawer.png) |
+
+| High-Stakes Approval Card | Click-Through Guide Overlay |
+| --- | --- |
+| ![Approval Card](docs/assets/panel_confirm_card.png) | ![Guide Overlay](docs/assets/overlay_guide_ink.png) |
+
+The Phase 3 runtime uses **zero Python** on the hot path:
 
 - **`desktop/` (`NOCA Dive.app`)** — Native Swift 6.3.3 (`-O -whole-module-optimization`): ScreenCaptureKit `IOSurface` BGRA8 capture excluding its own windows, dirty-rect tracker, POSIX SHM double-buffered frame publisher, click-through overlay (`ink` primitives), `CGEvent` actuation with Guide-mode lock, `>6 px` mouse/keypress takeover abort, double-`Esc` stop, `AVAudioEngine` raw `s16le` PCM ring playback (`0.75–1.75x`), and floating HUD.
 - `bridge-rs/` (`noca-dive-core`, pure zero-dependency Rust `1.99.0`, `lto="fat"`, `target-cpu=native`): exposes `libnoca_dive_core` (`bridge-rs/src/lib.rs`) shared directly with `sim/`, serves `NDB2` binary socket + POSIX SHM (`NDFR`/`NDPC`), compat NDJSON socket + read-only `127.0.0.1:18220` HTTP `/health` and `/status`, fast-path router (`42 ns` p50), fail-closed sandbox policy engine (5 presets), task spawner (`task.*` / `policy.*` IPC plus CLI subcommands), two-tier synchronous Safety Gate (`2.0 us` p50), speculative voice-to-vision prefix warming, NOCA-1.2-E2B `capture_px` contract with loop detection, and dedicated background `libsqlite3` WAL ledger (`0600`, zero raw media).
